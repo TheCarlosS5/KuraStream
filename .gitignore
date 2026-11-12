@@ -42,7 +42,6 @@ android/local.properties
 *.db
 *.db-shm
 *.db-wal
-kurastream_data.sql
 cache_*.json
 php_backend/cache_*.json
 php_backend/torrent_state.json
