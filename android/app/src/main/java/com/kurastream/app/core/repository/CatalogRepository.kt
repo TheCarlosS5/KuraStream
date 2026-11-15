@@ -162,6 +162,29 @@ class CatalogRepository(
         }
     }
 
+    /**
+     * A copy remux started at [startSeconds] begins at the keyframe before it. Returns that keyframe and the
+     * value to ask the server for so the stream lands exactly on it, or null when the server cannot tell
+     * (the player then keeps the plain start, as before).
+     */
+    suspend fun remuxStart(episodeId: String, startSeconds: Float, audioTrack: Int?): com.kurastream.app.core.player.RemuxStart? {
+        return try {
+            val info = apiService.getStreamAvailability(episodeId, startSeconds, audioTrack)
+            val keyframe = info.startKeyframe
+            val request = info.startRequest
+            // Only trust a keyframe a sane distance before the target (the server looks 20 s back).
+            if (keyframe == null || request == null || keyframe > startSeconds + 0.01f || startSeconds - keyframe > 25f) {
+                null
+            } else {
+                com.kurastream.app.core.player.RemuxStart(offsetSeconds = keyframe, requestSeconds = request)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun checkFavorite(showId: String): Result<Boolean> {
         return try {
             val res = apiService.checkFavorite(showId)

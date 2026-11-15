@@ -11,6 +11,14 @@ data class BaseResponseDto(
 )
 
 @Serializable
+data class StreamAvailabilityDto(
+    val success: Boolean = true,
+    val mode: String = "",
+    @SerialName("start_keyframe") val startKeyframe: Float? = null,
+    @SerialName("start_request") val startRequest: Float? = null
+)
+
+@Serializable
 data class ServerHealthDto(
     val success: Boolean = true,
     val status: String = "unknown",

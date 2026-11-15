@@ -51,6 +51,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -119,6 +123,7 @@ fun PlayerScreen(
     var showPartyChat by remember { mutableStateOf(false) }
     var partyRoomNameInput by remember { mutableStateOf("") }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
+    var showFileInfo by remember { mutableStateOf(false) }
 
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
@@ -129,10 +134,12 @@ fun PlayerScreen(
         showSpeedSheet ||
         showPartyChat ||
         showCreatePartyDialog ||
-        showPartyInfoDialog
+        showPartyInfoDialog ||
+        showFileInfo
 
     fun dismissTopOverlay(): Boolean {
         return when {
+            showFileInfo -> { showFileInfo = false; true }
             showSleepTimerSheet -> { showSleepTimerSheet = false; true }
             showEpisodesPanel -> { showEpisodesPanel = false; true }
             showTracksSheet -> { showTracksSheet = false; true }
@@ -224,6 +231,23 @@ fun PlayerScreen(
 
     LaunchedEffect(Unit) {
         viewModel.hudMessages.collect { message -> showGestureHud(message, Icons.Default.Info) }
+    }
+
+    // Seek ripple on the side of the screen that was tapped (the web player's seek feedback)
+    var seekFeedbackForward by remember { mutableStateOf(true) }
+    var seekFeedbackLabel by remember { mutableStateOf("") }
+    var seekFeedbackVisible by remember { mutableStateOf(false) }
+    var seekFeedbackJob by remember { mutableStateOf<Job?>(null) }
+
+    fun showSeekFeedback(forward: Boolean, seconds: Int) {
+        seekFeedbackForward = forward
+        seekFeedbackLabel = if (forward) "+$seconds s" else "-$seconds s"
+        seekFeedbackVisible = true
+        seekFeedbackJob?.cancel()
+        seekFeedbackJob = coroutineScope.launch {
+            delay(550)
+            seekFeedbackVisible = false
+        }
     }
 
     // Brightness adjustment helper
@@ -376,10 +400,7 @@ fun PlayerScreen(
                     }
                     is PlayerKeyAction.Seek -> {
                         viewModel.seekDoubleTap(forward = action.forward)
-                        val sec = state.doubleTapSeekSeconds
-                        val text = if (action.forward) "+${sec}s" else "-${sec}s"
-                        val icon = if (action.forward) Icons.Default.Forward10 else Icons.Default.Replay10
-                        showGestureHud(text, icon)
+                        showSeekFeedback(action.forward, state.doubleTapSeekSeconds)
                         true
                     }
                     is PlayerKeyAction.TogglePlayPause -> {
@@ -468,10 +489,10 @@ fun PlayerScreen(
                                             val sec = state.doubleTapSeekSeconds
                                             if (startPos.x < size.width / 2) {
                                                 viewModel.seekDoubleTap(forward = false)
-                                                showGestureHud("-${sec}s", Icons.Default.Replay10)
+                                                showSeekFeedback(false, sec)
                                             } else {
                                                 viewModel.seekDoubleTap(forward = true)
-                                                showGestureHud("+${sec}s", Icons.Default.Forward10)
+                                                showSeekFeedback(true, sec)
                                             }
                                         } else {
                                             // Single tap candidate
@@ -524,28 +545,32 @@ fun PlayerScreen(
             subtitleScale = state.subtitleScale
         )
 
-        // LAYER 2: Soft scrims behind the top and bottom controls (Netflix-style: the middle of the
-        // picture stays clear instead of dimming the whole frame).
+        // LAYER 2: Scrims behind the top and bottom bars, as in the web player (the middle stays clear).
         AnimatedVisibility(
             visible = state.controlsVisible && !state.controlsLocked,
             enter = fadeIn(),
             exit = fadeOut()
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.7f),
-                            0.28f to Color.Transparent,
-                            0.6f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.8f)
-                        )
-                    )
-            )
+            Box(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)))
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(180.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f))))
+                )
+            }
         }
 
-        // LAYER 3: KuraStream Custom Compose Controls
+        // LAYER 3: Controls, laid out like the web player: back + titles on top, round buttons in the
+        // middle, the timeline across the bottom and one row of buttons under it.
         AnimatedVisibility(
             visible = state.controlsVisible && !state.controlsLocked,
             enter = fadeIn(),
@@ -553,33 +578,31 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // TOP BAR: back, titles, compact actions
+                // TOP BAR: back and titles
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(horizontal = KuraDimens.Space4, vertical = KuraDimens.Space2),
+                        .padding(horizontal = PlayerPad, vertical = KuraDimens.Space3),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = {
-                        viewModel.saveCurrentProgress()
-                        onNavigateBack()
-                    }) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Volver",
-                            tint = Color.White
-                        )
-                    }
+                    PlayerBarButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Volver",
+                        onClick = {
+                            viewModel.saveCurrentProgress()
+                            onNavigateBack()
+                        }
+                    )
 
-                    Spacer(modifier = Modifier.width(KuraDimens.Space1))
+                    Spacer(modifier = Modifier.width(KuraDimens.Space3))
 
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = state.show?.title ?: "",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
                             color = Color.White,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -594,249 +617,88 @@ fun PlayerScreen(
                             }
                             Text(
                                 text = "$epLabel · ${ep.title.ifBlank { "Episodio ${ep.episodeNumber}" }}$partyLabel",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.7f),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.72f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
 
-                    // Watch Party: the icon turns mint with a live dot while a room is active; inside a
-                    // room it opens the chat (with an unread count), like the web sidebar.
-                    IconButton(onClick = {
-                        if (state.isWatchPartyActive) {
-                            showPartyChat = true
-                        } else {
-                            partyRoomNameInput = state.show?.let { "${it.title} - T${state.episode?.seasonNumber}E${state.episode?.episodeNumber}" } ?: "Watch Party"
-                            showCreatePartyDialog = true
-                        }
-                    }) {
-                        Box {
-                            Icon(
-                                imageVector = Icons.Default.Group,
-                                contentDescription = if (state.isWatchPartyActive) "Watch Party activa" else "Watch Party",
-                                tint = if (state.isWatchPartyActive) KuraColors.Secondary else Color.White
-                            )
-                            if (state.isWatchPartyActive && state.partyUnreadCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 6.dp, y = (-6).dp)
-                                        .size(16.dp)
-                                        .background(KuraColors.Danger, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = if (state.partyUnreadCount > 9) "9+" else state.partyUnreadCount.toString(),
-                                        color = Color.White,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            } else if (state.isWatchPartyActive) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(7.dp)
-                                        .background(KuraColors.Secondary, CircleShape)
-                                )
-                            }
-                        }
-                    }
-
-                    // Sleep Timer
-                    IconButton(
-                        onClick = {
-                            if (state.isWatchPartyActive) {
-                                showGestureHud(
-                                    context.getString(R.string.sleep_timer_disabled_party),
-                                    Icons.Default.Bedtime
-                                )
-                            } else {
-                                showSleepTimerSheet = true
-                            }
-                        }
-                    ) {
-                        if (state.isSleepTimerActive && !state.sleepTimerText.isNullOrBlank()) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .background(KuraColors.Primary.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Bedtime,
-                                    contentDescription = stringResource(R.string.sleep_timer),
-                                    tint = KuraColors.Primary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = state.sleepTimerText ?: "",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White
-                                )
-                            }
-                        } else {
+                    // A running sleep timer stays in sight; everything else lives in the settings menu.
+                    if (state.isSleepTimerActive && !state.sleepTimerText.isNullOrBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(KuraShapes.Pill)
+                                .background(PlayerPanelColor)
+                                .clickable { showSleepTimerSheet = true }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.Bedtime,
                                 contentDescription = stringResource(R.string.sleep_timer),
-                                tint = Color.White
+                                tint = KuraColors.Primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = state.sleepTimerText ?: "",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White
                             )
                         }
                     }
-
-                    IconButton(onClick = viewModel::toggleLock) {
-                        Icon(
-                            imageVector = Icons.Default.LockOpen,
-                            contentDescription = "Bloquear controles",
-                            tint = Color.White
-                        )
-                    }
-
-                    // PiP (minSdk 26+)
-                    IconButton(onClick = {
-                        val act = context as? Activity
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && act != null && act.supportsPictureInPicture()) {
-                            act.enterPictureInPictureMode(PipController.buildParams(act, state.isPlaying, false))
-                        }
-                    }) {
-                        Icon(
-                            imageVector = Icons.Default.PictureInPicture,
-                            contentDescription = "Imagen en imagen",
-                            tint = Color.White
-                        )
-                    }
                 }
 
-                // CENTER: rewind / play-pause / forward, plain icons over the picture
+                // CENTER: -10 s / play-pause / +10 s on dark round buttons (hidden while loading, as on the web)
+                val showCenter = !(state.isBuffering && !state.isPlaying) && state.errorMessage == null
                 Row(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalArrangement = Arrangement.spacedBy(56.dp),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .graphicsLayer { alpha = if (showCenter) 1f else 0f },
+                    horizontalArrangement = Arrangement.spacedBy(48.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    var isRewindFocused by remember { mutableStateOf(false) }
-                    IconButton(
+                    PlayerCenterButton(
+                        icon = Icons.Default.Replay10,
+                        contentDescription = "Retroceder 10 segundos",
+                        size = 58.dp,
+                        iconSize = 34.dp,
                         onClick = {
                             viewModel.seekRelative(-10f)
-                            showGestureHud("-10s", Icons.Default.Replay10)
-                        },
-                        modifier = Modifier
-                            .size(56.dp)
-                            .onFocusChanged { isRewindFocused = it.isFocused }
-                            .then(
-                                if (isRewindFocused) {
-                                    Modifier
-                                        .background(Color.White.copy(alpha = 0.25f), CircleShape)
-                                        .border(2.dp, KuraColors.Primary, CircleShape)
-                                } else {
-                                    Modifier
-                                }
-                            )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Replay10,
-                            contentDescription = "Retroceder 10s",
-                            tint = Color.White,
-                            modifier = Modifier.size(40.dp)
-                        )
-                    }
-
-                    var isPlayPauseFocused by remember { mutableStateOf(false) }
-                    IconButton(
+                            showSeekFeedback(false, 10)
+                        }
+                    )
+                    PlayerCenterButton(
+                        icon = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (state.isPlaying) "Pausar" else "Reproducir",
+                        size = 78.dp,
+                        iconSize = 44.dp,
                         onClick = viewModel::togglePlayPause,
-                        modifier = Modifier
-                            .size(72.dp)
-                            .focusRequester(playPauseFocusRequester)
-                            .onFocusChanged { isPlayPauseFocused = it.isFocused }
-                            .then(
-                                if (isPlayPauseFocused) {
-                                    Modifier
-                                        .background(Color.White.copy(alpha = 0.25f), CircleShape)
-                                        .border(2.dp, KuraColors.Primary, CircleShape)
-                                } else {
-                                    Modifier
-                                }
-                            )
-                    ) {
-                        Icon(
-                            imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (state.isPlaying) "Pausar" else "Reproducir",
-                            tint = Color.White,
-                            modifier = Modifier.size(60.dp)
-                        )
-                    }
-
-                    var isForwardFocused by remember { mutableStateOf(false) }
-                    IconButton(
+                        modifier = Modifier.focusRequester(playPauseFocusRequester)
+                    )
+                    PlayerCenterButton(
+                        icon = Icons.Default.Forward10,
+                        contentDescription = "Avanzar 10 segundos",
+                        size = 58.dp,
+                        iconSize = 34.dp,
                         onClick = {
                             viewModel.seekRelative(10f)
-                            showGestureHud("+10s", Icons.Default.Forward10)
-                        },
-                        modifier = Modifier
-                            .size(56.dp)
-                            .onFocusChanged { isForwardFocused = it.isFocused }
-                            .then(
-                                if (isForwardFocused) {
-                                    Modifier
-                                        .background(Color.White.copy(alpha = 0.25f), CircleShape)
-                                        .border(2.dp, KuraColors.Primary, CircleShape)
-                                } else {
-                                    Modifier
-                                }
-                            )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Forward10,
-                            contentDescription = "Adelantar 10s",
-                            tint = Color.White,
-                            modifier = Modifier.size(40.dp)
-                        )
-                    }
+                            showSeekFeedback(true, 10)
+                        }
+                    )
                 }
 
-                // BOTTOM: skip buttons, thin timeline, labelled secondary actions
+                // BOTTOM: timeline, then one row: playback + time on the left, panels and settings on the right
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = KuraDimens.Space5)
+                        .padding(horizontal = PlayerPad)
                         .padding(bottom = KuraDimens.Space2)
                 ) {
-                    if (state.isInIntro) {
-                        KuraButton(
-                            onClick = viewModel::skipIntro,
-                            text = stringResource(R.string.skip_intro),
-                            modifier = Modifier.align(Alignment.End),
-                            leadingIcon = {
-                                Icon(imageVector = Icons.Default.SkipNext, contentDescription = null)
-                            }
-                        )
-                        Spacer(modifier = Modifier.height(KuraDimens.Space3))
-                    } else if (state.isInCredits) {
-                        KuraButton(
-                            onClick = { viewModel.skipCredits() },
-                            text = stringResource(R.string.skip_credits),
-                            modifier = Modifier.align(Alignment.End),
-                            leadingIcon = {
-                                Icon(imageVector = Icons.Default.SkipNext, contentDescription = null)
-                            }
-                        )
-                        Spacer(modifier = Modifier.height(KuraDimens.Space3))
-                    } else if (state.isInOutro && state.nextEpisode != null && !state.upNextVisible) {
-                        KuraButton(
-                            onClick = { viewModel.playNextEpisode() },
-                            text = stringResource(R.string.next_episode),
-                            modifier = Modifier.align(Alignment.End),
-                            leadingIcon = {
-                                Icon(imageVector = Icons.Default.SkipNext, contentDescription = null)
-                            }
-                        )
-                        Spacer(modifier = Modifier.height(KuraDimens.Space3))
-                    }
-
                     val duration = state.durationSeconds.coerceAtLeast(1f)
                     val currentDisplayPos = (if (isScrubbing) scrubPosition else state.absolutePositionSeconds)
                         .coerceIn(0f, duration)
@@ -845,87 +707,117 @@ fun PlayerScreen(
                     val offset = state.streamStartOffsetSeconds.coerceIn(0f, duration)
                     val bufferedPos = offset + (duration - offset) * (state.bufferedPercentage / 100f)
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatTime(currentDisplayPos),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White
-                        )
-
-                        ThinSeekBar(
-                            position = currentDisplayPos,
-                            buffered = bufferedPos,
-                            duration = duration,
-                            chapters = state.chapters,
-                            introStart = state.episode?.introStart,
-                            introEnd = state.episode?.introEnd,
-                            isDragging = isScrubbing,
-                            onScrub = { target ->
-                                isScrubbing = true
-                                scrubPosition = target
-                                viewModel.onUserInteraction()
-                            },
-                            onScrubFinished = {
-                                isScrubbing = false
-                                viewModel.seekToAbsolute(scrubPosition)
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = KuraDimens.Space3)
-                        )
-
-                        Text(
-                            text = "-${formatTime(duration - currentDisplayPos)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.8f)
-                        )
-                    }
+                    ThinSeekBar(
+                        position = currentDisplayPos,
+                        buffered = bufferedPos,
+                        duration = duration,
+                        chapters = state.chapters,
+                        introStart = state.episode?.introStart,
+                        introEnd = state.episode?.introEnd,
+                        isDragging = isScrubbing,
+                        onScrub = { target ->
+                            isScrubbing = true
+                            scrubPosition = target
+                            viewModel.onUserInteraction()
+                        },
+                        onScrubFinished = {
+                            isScrubbing = false
+                            viewModel.seekToAbsolute(scrubPosition)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        PlayerTextAction(
-                            icon = Icons.Default.Speed,
-                            label = if (state.isWatchPartyActive) "Velocidad (1x fija)" else "Velocidad (${formatSpeed(state.playbackSpeed)})",
-                            onClick = {
-                                if (state.isWatchPartyActive) showGestureHud("La velocidad es fija durante un Watch Party", Icons.Default.Info)
-                                else showSpeedSheet = true
-                            }
-                        )
-                        if (state.showEpisodes.size > 1) {
-                            PlayerTextAction(
-                                icon = Icons.Default.VideoLibrary,
-                                label = "Episodios",
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PlayerBarButton(
+                                icon = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (state.isPlaying) "Pausar" else "Reproducir",
+                                onClick = viewModel::togglePlayPause
+                            )
+                            PlayerBarButton(
+                                icon = Icons.Default.Replay10,
+                                contentDescription = "Retroceder 10 segundos",
                                 onClick = {
-                                    viewModel.loadEpisodeProgress()
-                                    showEpisodesPanel = true
+                                    viewModel.seekRelative(-10f)
+                                    showSeekFeedback(false, 10)
                                 }
                             )
+                            PlayerBarButton(
+                                icon = Icons.Default.Forward10,
+                                contentDescription = "Avanzar 10 segundos",
+                                onClick = {
+                                    viewModel.seekRelative(10f)
+                                    showSeekFeedback(true, 10)
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(KuraDimens.Space2))
+                            Text(
+                                text = formatTime(currentDisplayPos),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "  /  ${formatTime(duration)}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White.copy(alpha = 0.65f)
+                            )
                         }
-                        PlayerTextAction(
-                            icon = Icons.Default.Subtitles,
-                            label = "Audio y subtítulos",
-                            onClick = { showTracksSheet = true }
-                        )
-                        PlayerTextAction(
-                            icon = Icons.Default.AspectRatio,
-                            label = when (state.videoFitMode) {
-                                VideoFitMode.FIT -> "Ajustar"
-                                VideoFitMode.ZOOM -> "Zoom"
-                                VideoFitMode.STRETCH -> "Estirar"
-                            },
-                            onClick = viewModel::toggleFitMode
-                        )
-                        if (state.nextEpisode != null && (!state.isWatchPartyActive || state.isPartyHost)) {
-                            PlayerTextAction(
-                                icon = Icons.Default.SkipNext,
-                                label = "Siguiente episodio",
-                                onClick = { viewModel.playNextEpisode() }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (state.nextEpisode != null && (!state.isWatchPartyActive || state.isPartyHost)) {
+                                PlayerBarButton(
+                                    icon = Icons.Default.SkipNext,
+                                    contentDescription = "Siguiente episodio",
+                                    label = "Siguiente",
+                                    onClick = { viewModel.playNextEpisode() }
+                                )
+                            }
+                            if (state.showEpisodes.size > 1) {
+                                PlayerBarButton(
+                                    icon = Icons.Default.VideoLibrary,
+                                    contentDescription = "Episodios",
+                                    onClick = {
+                                        viewModel.loadEpisodeProgress()
+                                        showEpisodesPanel = true
+                                    }
+                                )
+                            }
+                            PlayerBarButton(
+                                icon = Icons.Default.Subtitles,
+                                contentDescription = "Audio y subtítulos",
+                                onClick = { showTracksSheet = true }
+                            )
+                            PlayerBarButton(
+                                icon = Icons.Default.Settings,
+                                contentDescription = "Ajustes de reproducción",
+                                onClick = { showSpeedSheet = true }
+                            )
+                            // Watch Party: mint with a live dot while a room is active; inside a room it
+                            // opens the chat (with an unread count), like the web sidebar.
+                            PlayerBarButton(
+                                icon = Icons.Default.Group,
+                                contentDescription = if (state.isWatchPartyActive) "Watch Party activa" else "Watch Party",
+                                tint = if (state.isWatchPartyActive) KuraColors.Secondary else Color.White,
+                                badge = when {
+                                    !state.isWatchPartyActive -> null
+                                    state.partyUnreadCount > 9 -> "9+"
+                                    state.partyUnreadCount > 0 -> state.partyUnreadCount.toString()
+                                    else -> ""
+                                },
+                                onClick = {
+                                    if (state.isWatchPartyActive) {
+                                        showPartyChat = true
+                                    } else {
+                                        partyRoomNameInput = state.show?.let { "${it.title} - T${state.episode?.seasonNumber}E${state.episode?.episodeNumber}" } ?: "Watch Party"
+                                        showCreatePartyDialog = true
+                                    }
+                                }
                             )
                         }
                     }
@@ -933,40 +825,107 @@ fun PlayerScreen(
             }
         }
 
-        // Resume notice with a one-tap "start over"
+        // Skip intro / credits / next episode: shown whether or not the controls are, as on the web
+        val skipLabel: String? = when {
+            state.controlsLocked || state.endScreenVisible || state.errorMessage != null -> null
+            !state.canControlPlayback -> null
+            state.isInIntro -> SKIP_INTRO_LABEL
+            state.isInCredits -> SKIP_CREDITS_LABEL
+            state.isInOutro && state.nextEpisode != null && !state.upNextVisible &&
+                (!state.isWatchPartyActive || state.isPartyHost) -> SKIP_NEXT_LABEL
+            else -> null
+        }
+        // The last label stays rendered while the button fades out
+        var shownSkipLabel by remember { mutableStateOf(skipLabel ?: SKIP_INTRO_LABEL) }
+        if (skipLabel != null && skipLabel != shownSkipLabel) shownSkipLabel = skipLabel
+        val overlayBottom by animateDpAsState(
+            targetValue = if (state.controlsVisible && !state.controlsLocked) 96.dp else KuraDimens.Space5,
+            label = "overlayBottom"
+        )
         AnimatedVisibility(
-            visible = state.resumedFromSeconds != null && !showEpisodesPanel,
-            enter = fadeIn() + slideInVertically { -it / 2 },
+            visible = skipLabel != null && !showEpisodesPanel && !showPartyChat,
+            enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 64.dp)
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(end = PlayerPad, bottom = overlayBottom)
         ) {
-            Surface(
-                shape = KuraShapes.Pill,
-                color = KuraColors.Background.copy(alpha = 0.9f),
-                border = BorderStroke(1.dp, KuraColors.Border)
-            ) {
+            run {
+                val label = shownSkipLabel
                 Row(
-                    modifier = Modifier.padding(start = KuraDimens.Space4, end = KuraDimens.Space1),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xC70A0D14))
+                        .border(1.dp, Color.White.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        .clickable {
+                            when (label) {
+                                SKIP_INTRO_LABEL -> viewModel.skipIntro()
+                                SKIP_CREDITS_LABEL -> viewModel.skipCredits()
+                                else -> viewModel.playNextEpisode()
+                            }
+                        }
+                        .padding(horizontal = 22.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Icon(
+                        imageVector = Icons.Default.SkipNext,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Text(
-                        text = "Reanudado en ${formatTime(state.resumedFromSeconds ?: 0f)}",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
-                    TextButton(onClick = viewModel::restartFromBeginning) {
-                        Icon(
-                            imageVector = Icons.Default.Replay,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Desde el principio", style = MaterialTheme.typography.labelMedium)
-                    }
                 }
+            }
+        }
+
+        // Resume notice with a one-tap "start over" (bottom left, as on the web)
+        AnimatedVisibility(
+            visible = state.resumedFromSeconds != null && !showEpisodesPanel && !showPartyChat,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(start = PlayerPad, bottom = overlayBottom)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(PlayerPanelColor)
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                    .padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.History,
+                    contentDescription = null,
+                    tint = KuraColors.Primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Continuando desde ${formatTime(state.resumedFromSeconds ?: 0f)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White
+                )
+                Text(
+                    text = "Empezar desde el principio",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.White.copy(alpha = 0.1f))
+                        .clickable(onClick = viewModel::restartFromBeginning)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
             }
         }
 
@@ -1115,90 +1074,157 @@ fun PlayerScreen(
             }
         }
 
-        // Gesture Feedback HUD
+        // HUD pill near the top (volume, brightness, notices), as on the web
         AnimatedVisibility(
             visible = gestureHudVisible && gestureHudText != null,
-            enter = fadeIn(animationSpec = tween(120)) + scaleIn(initialScale = 0.92f, animationSpec = tween(120)),
+            enter = fadeIn(animationSpec = tween(150)) + slideInVertically(animationSpec = tween(150)) { -it / 4 },
             exit = fadeOut(animationSpec = tween(220)),
-            modifier = Modifier.align(Alignment.Center)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
         ) {
-            Surface(
+            Row(
                 modifier = Modifier
-                    .padding(16.dp),
-                shape = KuraShapes.Modal,
-                color = KuraColors.Background.copy(alpha = 0.88f),
-                border = BorderStroke(1.dp, KuraColors.Border)
+                    .clip(KuraShapes.Pill)
+                    .background(Color(0xD10A0D14))
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    gestureHudIcon?.let { icon ->
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = null,
-                            tint = KuraColors.Primary,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-                    Text(
-                        text = gestureHudText.orEmpty(),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = KuraColors.TextMain
+                gestureHudIcon?.let { icon ->
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
+                Text(
+                    text = gestureHudText.orEmpty(),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
             }
         }
 
-        // Buffering Indicator
-        if (state.isBuffering && !state.isPlaying) {
+        // Seek ripple on the tapped side
+        AnimatedVisibility(
+            visible = seekFeedbackVisible,
+            enter = fadeIn(animationSpec = tween(100)),
+            exit = fadeOut(animationSpec = tween(200)),
+            modifier = Modifier
+                .align(if (seekFeedbackForward) Alignment.CenterEnd else Alignment.CenterStart)
+                .fillMaxHeight()
+                .fillMaxWidth(0.38f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(
+                        if (seekFeedbackForward) RoundedCornerShape(topStartPercent = 50, bottomStartPercent = 50)
+                        else RoundedCornerShape(topEndPercent = 50, bottomEndPercent = 50)
+                    )
+                    .background(Color.White.copy(alpha = 0.10f)),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = if (seekFeedbackForward) Icons.Default.FastForward else Icons.Default.FastRewind,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(30.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = seekFeedbackLabel,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
+        }
+
+        // Loader
+        if (state.isBuffering && !state.isPlaying && state.errorMessage == null) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
                 CircularProgressIndicator(
                     color = KuraColors.Primary,
-                    strokeWidth = 3.dp,
-                    modifier = Modifier.size(48.dp)
+                    trackColor = Color.White.copy(alpha = 0.18f),
+                    strokeWidth = 4.dp,
+                    modifier = Modifier.size(58.dp)
                 )
             }
         }
 
-        // Error Banner
+        // Error overlay: dimmed picture and a card with retry / back (the web's error card)
         if (state.errorMessage != null) {
-            Surface(
+            Box(
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(KuraDimens.Space6),
-                shape = KuraShapes.Modal,
-                color = KuraColors.Surface,
-                border = BorderStroke(1.dp, if (state.isTranscodingBusy) KuraColors.Primary else KuraColors.Danger)
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}),
+                contentAlignment = Alignment.Center
             ) {
                 Column(
-                    modifier = Modifier.padding(KuraDimens.Space5),
+                    modifier = Modifier
+                        .padding(KuraDimens.Space5)
+                        .widthIn(max = 460.dp)
+                        .clip(KuraShapes.Modal)
+                        .background(PlayerPanelColor)
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), KuraShapes.Modal)
+                        .padding(horizontal = 26.dp, vertical = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (state.isTranscodingBusy) {
                         CircularProgressIndicator(
                             color = KuraColors.Primary,
+                            trackColor = Color.White.copy(alpha = 0.18f),
                             strokeWidth = 3.dp,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(36.dp)
                         )
-                        Spacer(modifier = Modifier.height(KuraDimens.Space2))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = KuraColors.Warning,
+                            modifier = Modifier.size(40.dp)
+                        )
                     }
+                    Spacer(modifier = Modifier.height(KuraDimens.Space2))
+                    Text(
+                        text = if (state.isTranscodingBusy) "Servidor ocupado" else "Error de reproducción",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    Spacer(modifier = Modifier.height(KuraDimens.Space2))
                     Text(
                         text = state.errorMessage!!,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = KuraColors.TextMain
+                        color = Color.White.copy(alpha = 0.72f),
+                        textAlign = TextAlign.Center
                     )
                     if (!state.isTranscodingBusy) {
-                        Spacer(modifier = Modifier.height(KuraDimens.Space3))
-                        KuraButton(
-                            onClick = viewModel::retryPlayback,
-                            text = stringResource(R.string.retry)
-                        )
+                        Spacer(modifier = Modifier.height(KuraDimens.Space4))
+                        Row(horizontalArrangement = Arrangement.spacedBy(KuraDimens.Space3)) {
+                            KuraButton(
+                                onClick = viewModel::retryPlayback,
+                                text = stringResource(R.string.retry),
+                                leadingIcon = { Icon(imageVector = Icons.Default.Refresh, contentDescription = null) }
+                            )
+                            KuraOutlinedButton(
+                                onClick = {
+                                    viewModel.saveCurrentProgress()
+                                    onNavigateBack()
+                                },
+                                text = "Volver"
+                            )
+                        }
                     }
                 }
             }
@@ -1213,7 +1239,7 @@ fun PlayerScreen(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .padding(end = KuraDimens.Space5, bottom = if (state.controlsVisible) 120.dp else KuraDimens.Space5)
+                .padding(end = PlayerPad, bottom = overlayBottom)
         ) {
             if (upNext != null) {
                 UpNextCard(
@@ -1226,228 +1252,255 @@ fun PlayerScreen(
             }
         }
 
-        // Audio & Subtitles Bottom Sheet
+        // Audio & subtitles: a centred dialog with two columns that stays open while choosing (web modal)
         if (showTracksSheet) {
-            ModalBottomSheet(
+            Dialog(
                 onDismissRequest = { showTracksSheet = false },
-                containerColor = KuraColors.Surface,
-                dragHandle = { BottomSheetDefaults.DragHandle(color = KuraColors.Border) }
+                properties = DialogProperties(usePlatformDefaultWidth = false)
             ) {
-                // The player is in landscape, so a long track list must scroll inside the sheet.
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(KuraDimens.Space5)
+                        .fillMaxWidth(0.86f)
+                        .widthIn(max = 720.dp)
+                        .fillMaxHeight(0.92f)
+                        .clip(KuraShapes.Modal)
+                        .background(PlayerPanelColor)
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), KuraShapes.Modal)
                 ) {
-                    Text(
-                        text = stringResource(R.string.audio_and_subtitles),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = KuraColors.TextMain,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(KuraDimens.Space4))
-
-                    // Audio Tracks
-                    Text(
-                        text = stringResource(R.string.audio),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = KuraColors.Secondary
-                    )
-                    Spacer(modifier = Modifier.height(KuraDimens.Space2))
-                    val audioLabels = TrackLabels.audio(state.availableAudioTracks)
-                    state.availableAudioTracks.forEachIndexed { index, _ ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(KuraShapes.Control)
-                                .clickable {
-                                    viewModel.selectAudioTrack(index)
-                                    showTracksSheet = false
-                                }
-                                .padding(vertical = KuraDimens.Space2, horizontal = KuraDimens.Space3),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TrackLabelText(
-                                label = audioLabels[index],
-                                selected = state.selectedAudioTrackIndex == index
-                            )
-                            if (state.selectedAudioTrackIndex == index) {
-                                Icon(imageVector = Icons.Default.Check, contentDescription = null, tint = KuraColors.Primary)
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(KuraDimens.Space4))
-
-                    // Subtitle Tracks
-                    Text(
-                        text = stringResource(R.string.subtitles),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = KuraColors.Secondary
-                    )
-                    Spacer(modifier = Modifier.height(KuraDimens.Space2))
-
-                    // Disabled Option
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(KuraShapes.Control)
-                            .clickable {
-                                viewModel.selectSubtitleTrack(-1)
-                                showTracksSheet = false
-                            }
-                            .padding(vertical = KuraDimens.Space2, horizontal = KuraDimens.Space3),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = stringResource(R.string.subtitles_off),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (state.selectedSubtitleTrackIndex == -1) KuraColors.Primary else KuraColors.TextMain
+                            text = "Audio y subtítulos",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.weight(1f)
                         )
-                        if (state.selectedSubtitleTrackIndex == -1) {
-                            Icon(imageVector = Icons.Default.Check, contentDescription = null, tint = KuraColors.Primary)
+                        IconButton(onClick = { showTracksSheet = false }) {
+                            Icon(imageVector = Icons.Default.Close, contentDescription = "Cerrar", tint = Color.White)
                         }
                     }
-
-                    val subtitleLabels = TrackLabels.subtitles(state.availableSubtitleTracks)
-                    state.availableSubtitleTracks.forEachIndexed { index, subTrack ->
-                        val isBitmap = subTrack.isBitmap
-                        val rawLabel = subtitleLabels[index]
-                        val displayLabel = if (isBitmap) {
-                            rawLabel.copy(label = "${rawLabel.label} (no compatible)")
-                        } else {
-                            rawLabel
-                        }
-                        Row(
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(KuraShapes.Control)
-                                .clickable {
-                                    viewModel.selectSubtitleTrack(index)
-                                    if (!isBitmap) {
-                                        showTracksSheet = false
-                                    }
-                                }
-                                .padding(vertical = KuraDimens.Space2, horizontal = KuraDimens.Space3),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
                         ) {
-                            TrackLabelText(
-                                label = displayLabel,
-                                selected = state.selectedSubtitleTrackIndex == index,
-                                enabled = !isBitmap
-                            )
-                            if (state.selectedSubtitleTrackIndex == index) {
-                                Icon(imageVector = Icons.Default.Check, contentDescription = null, tint = KuraColors.Primary)
+                            PlayerMenuHeader(icon = Icons.AutoMirrored.Filled.VolumeUp, text = "Audio")
+                            val audioLabels = TrackLabels.audio(state.availableAudioTracks)
+                            state.availableAudioTracks.forEachIndexed { index, _ ->
+                                TrackItem(
+                                    label = audioLabels[index],
+                                    selected = state.selectedAudioTrackIndex == index,
+                                    onClick = {
+                                        if (state.selectedAudioTrackIndex != index) viewModel.selectAudioTrack(index)
+                                    }
+                                )
                             }
                         }
-                    }
-
-                    Spacer(modifier = Modifier.height(KuraDimens.Space4))
-                    Text(
-                        text = "Tamaño de subtítulos",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = KuraColors.Secondary
-                    )
-                    Spacer(modifier = Modifier.height(KuraDimens.Space2))
-                    Row(horizontalArrangement = Arrangement.spacedBy(KuraDimens.Space2)) {
-                        listOf(
-                            0f to "Original",
-                            0.8f to "Pequeño",
-                            1.3f to "Grande",
-                            1.6f to "Muy grande"
-                        ).forEach { (scale, label) ->
-                            FilterChip(
-                                selected = state.subtitleScale == scale,
-                                onClick = { viewModel.setSubtitleScale(scale) },
-                                label = { Text(label) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = KuraColors.PrimarySoft,
-                                    selectedLabelColor = KuraColors.Primary,
-                                    containerColor = KuraColors.SurfaceRaised,
-                                    labelColor = KuraColors.TextSecondary
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            PlayerMenuHeader(icon = Icons.Default.Subtitles, text = "Subtítulos")
+                            TrackItem(
+                                label = TrackLabel(label = stringResource(R.string.subtitles_off), detail = ""),
+                                selected = state.selectedSubtitleTrackIndex == -1,
+                                onClick = { viewModel.selectSubtitleTrack(-1) }
+                            )
+                            val subtitleLabels = TrackLabels.subtitles(state.availableSubtitleTracks)
+                            state.availableSubtitleTracks.forEachIndexed { index, subTrack ->
+                                val rawLabel = subtitleLabels[index]
+                                TrackItem(
+                                    label = if (subTrack.isBitmap) rawLabel.copy(label = "${rawLabel.label} (no compatible)") else rawLabel,
+                                    selected = state.selectedSubtitleTrackIndex == index,
+                                    enabled = !subTrack.isBitmap,
+                                    onClick = { viewModel.selectSubtitleTrack(index) }
                                 )
-                            )
-                        }
-                    }
+                            }
 
-                    state.episode?.let { ep ->
-                        val details = listOfNotNull(
-                            ep.resolution.takeIf { it.isNotBlank() },
-                            ep.videoCodec.takeIf { it.isNotBlank() }?.uppercase(),
-                            ep.fps.takeIf { it > 0f }?.let { "${it.toInt()} fps" },
-                            ep.size.takeIf { it > 0L }?.let { formatBytes(it) },
-                            ep.container.takeIf { it.isNotBlank() }?.uppercase()
-                        )
-                        if (details.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(KuraDimens.Space4))
-                            Text(
-                                text = "Información del archivo",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = KuraColors.Secondary
-                            )
-                            Spacer(modifier = Modifier.height(KuraDimens.Space1))
-                            Text(
-                                text = details.joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = KuraColors.TextSecondary
-                            )
+                            PlayerMenuHeader(icon = Icons.Default.FormatSize, text = "Tamaño")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(0f to "Original", 0.8f to "Pequeño", 1.3f to "Grande", 1.6f to "Muy grande").forEach { (scale, label) ->
+                                    PlayerMenuChip(
+                                        text = label,
+                                        selected = state.subtitleScale == scale,
+                                        onClick = { viewModel.setSubtitleScale(scale) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
                         }
                     }
                 }
             }
         }
 
-        // Playback Speed Bottom Sheet
+        // Settings menu: the web player's "more" menu (speed grid, then a list of extras)
         if (showSpeedSheet) {
             ModalBottomSheet(
                 onDismissRequest = { showSpeedSheet = false },
-                containerColor = KuraColors.Surface,
-                dragHandle = { BottomSheetDefaults.DragHandle(color = KuraColors.Border) }
+                containerColor = PlayerPanelColor,
+                dragHandle = { BottomSheetDefaults.DragHandle(color = Color.White.copy(alpha = 0.25f)) }
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(KuraDimens.Space5)
+                        .padding(horizontal = KuraDimens.Space4)
+                        .padding(bottom = KuraDimens.Space4)
                 ) {
-                    Text(
-                        text = stringResource(R.string.playback_speed),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = KuraColors.TextMain,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(KuraDimens.Space3))
-
-                    val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-                    speeds.forEach { speed ->
+                    PlayerMenuHeader(icon = Icons.Default.Speed, text = "Velocidad")
+                    val speedLocked = state.isWatchPartyActive
+                    listOf(listOf(0.5f, 0.75f, 1f), listOf(1.25f, 1.5f, 2f)).forEach { rowSpeeds ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(KuraShapes.Control)
-                                .clickable {
-                                    viewModel.setPlaybackSpeed(speed)
-                                    showSpeedSheet = false
-                                }
-                                .padding(vertical = KuraDimens.Space3, horizontal = KuraDimens.Space3),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = "${speed}x",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (state.playbackSpeed == speed) KuraColors.Primary else KuraColors.TextMain
-                            )
-                            if (state.playbackSpeed == speed) {
-                                Icon(imageVector = Icons.Default.Check, contentDescription = null, tint = KuraColors.Primary)
+                            rowSpeeds.forEach { speed ->
+                                PlayerMenuChip(
+                                    text = if (speed == 1f) "Normal" else formatSpeed(speed),
+                                    selected = state.playbackSpeed == speed,
+                                    enabled = !speedLocked,
+                                    onClick = { viewModel.setPlaybackSpeed(speed) },
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }
+                    if (speedLocked) {
+                        Text(
+                            text = "La velocidad es fija durante un Watch Party",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.6f)
+                        )
+                    }
+
+                    PlayerMenuHeader(icon = Icons.Default.AspectRatio, text = "Pantalla")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            VideoFitMode.FIT to "Ajustar",
+                            VideoFitMode.ZOOM to "Zoom",
+                            VideoFitMode.STRETCH to "Estirar"
+                        ).forEach { (mode, label) ->
+                            PlayerMenuChip(
+                                text = label,
+                                selected = state.videoFitMode == mode,
+                                onClick = { viewModel.setFitMode(mode) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .padding(vertical = 6.dp)
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color.White.copy(alpha = 0.08f))
+                    )
+
+                    PlayerMenuItem(
+                        icon = Icons.Default.Bedtime,
+                        text = stringResource(R.string.sleep_timer),
+                        trailing = state.sleepTimerText?.takeIf { state.isSleepTimerActive },
+                        enabled = !state.isWatchPartyActive,
+                        onClick = {
+                            showSpeedSheet = false
+                            showSleepTimerSheet = true
+                        }
+                    )
+                    PlayerMenuItem(
+                        icon = Icons.Default.Lock,
+                        text = "Bloquear controles",
+                        onClick = {
+                            showSpeedSheet = false
+                            viewModel.toggleLock()
+                        }
+                    )
+                    val pipActivity = context as? Activity
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && pipActivity != null && pipActivity.supportsPictureInPicture()) {
+                        PlayerMenuItem(
+                            icon = Icons.Default.PictureInPicture,
+                            text = "Ventana flotante",
+                            onClick = {
+                                showSpeedSheet = false
+                                pipActivity.enterPictureInPictureMode(PipController.buildParams(pipActivity, state.isPlaying, false))
+                            }
+                        )
+                    }
+                    PlayerMenuItem(
+                        icon = Icons.Default.Info,
+                        text = "Información técnica",
+                        onClick = {
+                            showSpeedSheet = false
+                            showFileInfo = true
+                        }
+                    )
                 }
             }
+        }
+
+        // Technical information (web: "Información técnica")
+        if (showFileInfo) {
+            val ep = state.episode
+            AlertDialog(
+                onDismissRequest = { showFileInfo = false },
+                containerColor = PlayerPanelColor,
+                title = {
+                    Text(
+                        text = "Información técnica",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val audio = state.availableAudioTracks.getOrNull(state.selectedAudioTrackIndex)
+                        listOfNotNull(
+                            ep?.resolution?.takeIf { it.isNotBlank() }?.let { "Resolución" to it },
+                            ep?.videoCodec?.takeIf { it.isNotBlank() }?.let { "Video" to it.uppercase() },
+                            ep?.fps?.takeIf { it > 0f }?.let { "Fotogramas" to "${it.toInt()} fps" },
+                            audio?.codec?.takeIf { it.isNotBlank() }?.let { "Audio" to it.uppercase() },
+                            ep?.container?.takeIf { it.isNotBlank() }?.let { "Contenedor" to it.uppercase() },
+                            ep?.size?.takeIf { it > 0L }?.let { "Tamaño" to formatBytes(it) }
+                        ).forEach { (name, value) ->
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(text = name, style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.6f))
+                                Text(text = value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showFileInfo = false }) {
+                        Text("Cerrar", color = KuraColors.Primary)
+                    }
+                }
+            )
         }
 
         // Sleep Timer Bottom Sheet
@@ -1931,8 +1984,8 @@ private fun ThinSeekBar(
     onScrubFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val trackHeight by animateDpAsState(if (isDragging) 5.dp else 3.dp, label = "seekTrack")
-    val thumbSize by animateDpAsState(if (isDragging) 18.dp else 12.dp, label = "seekThumb")
+    val trackHeight by animateDpAsState(if (isDragging) 7.dp else 4.dp, label = "seekTrack")
+    val thumbSize by animateDpAsState(if (isDragging) 18.dp else 13.dp, label = "seekThumb")
     val played = (position / duration).coerceIn(0f, 1f)
     val bufferedFraction = (buffered / duration).coerceIn(played, 1f)
     var widthPx by remember { mutableFloatStateOf(1f) }
@@ -1974,13 +2027,13 @@ private fun ThinSeekBar(
                 .fillMaxWidth()
                 .height(trackHeight)
                 .clip(KuraShapes.Pill)
-                .background(Color.White.copy(alpha = 0.25f))
+                .background(Color.White.copy(alpha = 0.22f))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(bufferedFraction)
-                    .background(Color.White.copy(alpha = 0.35f))
+                    .background(Color.White.copy(alpha = 0.32f))
             )
             introRange?.let { (start, end) ->
                 Box(
@@ -2011,6 +2064,8 @@ private fun ThinSeekBar(
             modifier = Modifier
                 .offset(x = (trackWidth * played) - thumbSize / 2)
                 .size(thumbSize)
+                .border(3.dp, KuraColors.Primary.copy(alpha = if (isDragging) 0.25f else 0f), CircleShape)
+                .padding(if (isDragging) 3.dp else 0.dp)
                 .background(KuraColors.Primary, CircleShape)
         )
         if (isDragging) {
@@ -2063,10 +2118,18 @@ private fun EndScreen(
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(KuraDimens.Space6)) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .padding(KuraDimens.Space5)
+                .clip(KuraShapes.Modal)
+                .background(PlayerPanelColor)
+                .border(1.dp, Color.White.copy(alpha = 0.08f), KuraShapes.Modal)
+                .padding(26.dp)
+        ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
             )
@@ -2082,9 +2145,7 @@ private fun EndScreen(
                 if (canReplay) {
                     KuraOutlinedButton(onClick = onReplay, text = "Volver a ver")
                 }
-                TextButton(onClick = onBack) {
-                    Text("Salir", color = KuraColors.TextSecondary)
-                }
+                KuraOutlinedButton(onClick = onBack, text = "Volver a la serie")
             }
         }
     }
@@ -2257,42 +2318,226 @@ private fun formatBytes(bytes: Long): String {
     else String.format(java.util.Locale.US, "%.0f MB", bytes / 1_048_576.0)
 }
 
-/** Icon + small label button used in the player's bottom row. */
+private const val SKIP_INTRO_LABEL = "Omitir intro"
+private const val SKIP_CREDITS_LABEL = "Omitir créditos"
+private const val SKIP_NEXT_LABEL = "Siguiente episodio"
+
+/** Side padding of the player chrome (the web's --player-pad). */
+private val PlayerPad = 20.dp
+
+/** Panels, menus and cards over the video: the web's rgba(14, 18, 27, 0.97). */
+private val PlayerPanelColor = Color(0xF70E121B)
+
+/** A button of the player bars: 44 dp, rounded, icon only or icon + label (the web's .player-btn). */
 @Composable
-private fun PlayerTextAction(
+private fun PlayerBarButton(
     icon: ImageVector,
-    label: String,
-    onClick: () -> Unit
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    tint: Color = Color.White,
+    badge: String? = null
 ) {
     var isFocused by remember { mutableStateOf(false) }
-    TextButton(
-        onClick = onClick,
-        colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
-        contentPadding = PaddingValues(horizontal = KuraDimens.Space2, vertical = KuraDimens.Space1),
-        modifier = Modifier
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = modifier
+            .defaultMinSize(minWidth = 44.dp)
+            .height(44.dp)
+            .clip(shape)
             .onFocusChanged { isFocused = it.isFocused }
             .then(
                 if (isFocused) {
                     Modifier
-                        .background(Color.White.copy(alpha = 0.2f), RoundedCornerShape(8.dp))
-                        .border(1.5.dp, KuraColors.Primary, RoundedCornerShape(8.dp))
+                        .background(Color.White.copy(alpha = 0.12f), shape)
+                        .border(2.dp, KuraColors.Primary, shape)
                 } else {
                     Modifier
                 }
             )
+            .clickable(onClickLabel = contentDescription, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Box {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(24.dp)
+            )
+            if (badge != null) {
+                if (badge.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 3.dp, y = (-3).dp)
+                            .size(7.dp)
+                            .background(KuraColors.Secondary, CircleShape)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 7.dp, y = (-7).dp)
+                            .size(16.dp)
+                            .background(KuraColors.Danger, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(text = badge, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+        if (label != null) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = tint,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/** Round, dark button in the middle of the picture (the web's .center-action-btn / .center-skip-btn). */
+@Composable
+private fun PlayerCenterButton(
+    icon: ImageVector,
+    contentDescription: String,
+    size: androidx.compose.ui.unit.Dp,
+    iconSize: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Color(0x9E0A0D14), CircleShape)
+            .onFocusChanged { isFocused = it.isFocused }
+            .then(if (isFocused) Modifier.border(2.dp, KuraColors.Primary, CircleShape) else Modifier)
+            .clickable(onClickLabel = contentDescription, onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = null,
-            modifier = Modifier.size(20.dp)
+            contentDescription = contentDescription,
+            tint = Color.White,
+            modifier = Modifier.size(iconSize)
         )
-        Spacer(modifier = Modifier.width(6.dp))
+    }
+}
+
+/** Small upper-case section title of the player menus. */
+@Composable
+private fun PlayerMenuHeader(icon: ImageVector, text: String) {
+    Row(
+        modifier = Modifier.padding(start = 4.dp, top = 10.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.size(15.dp))
         Text(
-            text = label,
+            text = text.uppercase(),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+            color = Color.White.copy(alpha = 0.6f)
+        )
+    }
+}
+
+/** One option of a menu grid (speed, picture, subtitle size): the web's .speed-opt. */
+@Composable
+private fun PlayerMenuChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = modifier
+            .graphicsLayer { alpha = if (enabled) 1f else 0.4f }
+            .clip(shape)
+            .background(if (selected) KuraColors.PrimarySoft else Color.White.copy(alpha = 0.05f))
+            .border(1.dp, if (selected) KuraColors.Primary else Color.White.copy(alpha = 0.08f), shape)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
             style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) Color.White else Color.White.copy(alpha = 0.85f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+/** A row of the settings menu: icon, label and an optional value on the right. */
+@Composable
+private fun PlayerMenuItem(
+    icon: ImageVector,
+    text: String,
+    onClick: () -> Unit,
+    trailing: String? = null,
+    enabled: Boolean = true
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer { alpha = if (enabled) 1f else 0.4f }
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(19.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color.White.copy(alpha = 0.92f),
+            modifier = Modifier.weight(1f)
+        )
+        if (trailing != null) {
+            Text(text = trailing, style = MaterialTheme.typography.labelMedium, color = KuraColors.Primary)
+        }
+    }
+}
+
+/** A track of the audio / subtitle lists: a check on the active one, which is tinted (web .track-item). */
+@Composable
+private fun TrackItem(label: TrackLabel, selected: Boolean, onClick: () -> Unit, enabled: Boolean = true) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 4.dp)
+            .clip(shape)
+            .background(if (selected) KuraColors.PrimarySoft else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.Check,
+            contentDescription = null,
+            tint = if (selected) KuraColors.Primary else Color.Transparent,
+            modifier = Modifier.size(18.dp)
+        )
+        TrackLabelText(label = label, selected = selected, enabled = enabled)
     }
 }
 
@@ -2308,7 +2553,7 @@ private fun formatTime(seconds: Float): String {
     return if (hrs > 0) {
         String.format(java.util.Locale.US, "%d:%02d:%02d", hrs, mins, secs)
     } else {
-        String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+        String.format(java.util.Locale.US, "%d:%02d", mins, secs)
     }
 }
 

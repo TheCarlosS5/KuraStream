@@ -102,6 +102,9 @@ class PlayerViewModel @Inject constructor(
     private var pendingSeekJob: Job? = null
     private var pendingSeekTarget: Float? = null
 
+    /** Waiting for the server to say where a remux will really start (see CatalogRepository.remuxStart). */
+    private var remuxStartJob: Job? = null
+
     /** "Up next" card: shown with the credits (or the last 20 s); dismissed by "Ver créditos". */
     private var upNextDismissed = false
 
@@ -471,8 +474,12 @@ class PlayerViewModel @Inject constructor(
         pendingSeekJob = null
         pendingSeekTarget = null
 
+        remuxStartJob?.cancel()
+        remuxStartJob = null
+
         val wasPlaying = initialPlayWhenReady ?: (p.playWhenReady && p.playbackState != Player.STATE_ENDED)
         val currentSpeed = _playerState.value.playbackSpeed
+        val decoders = if (rawDirectDisabled) RemuxOnlyDecoders else com.kurastream.app.core.player.DeviceVideoDecoders
 
         val resolved = StreamResolver.resolvePlaybackStream(
             baseUrl = baseUrl,
@@ -480,8 +487,50 @@ class PlayerViewModel @Inject constructor(
             requestedResumePositionSeconds = resumePositionSeconds,
             selectedAudioTrackIndex = audioTrackIndex,
             forceH264 = forceH264,
-            decoders = if (rawDirectDisabled) RemuxOnlyDecoders else com.kurastream.app.core.player.DeviceVideoDecoders
+            decoders = decoders
         )
+
+        if (!resolved.isDirectPlay && resolved.streamStartOffsetSeconds > 0f && !forceH264) {
+            // A remux that does not start at 0: ask where it will really begin before loading it. Until then the
+            // target is "where we are" (the tracker ignores the outgoing stream while a seek is pending).
+            pendingSeekTarget = resumePositionSeconds
+            _playerState.update { it.copy(absolutePositionSeconds = resumePositionSeconds, isBuffering = true) }
+            remuxStartJob = viewModelScope.launch {
+                val start = withTimeoutOrNull(REMUX_START_TIMEOUT_MS) {
+                    catalogRepository.remuxStart(
+                        episodeId = episode.id,
+                        startSeconds = resumePositionSeconds,
+                        audioTrack = StreamResolver.resolveAudioTrackBackendParam(episode, audioTrackIndex)
+                    )
+                }
+                remuxStartJob = null
+                pendingSeekTarget = null
+                if (playbackRevoked || isCleared || player !== p) return@launch
+                val aligned = if (start == null) resolved else StreamResolver.resolvePlaybackStream(
+                    baseUrl = baseUrl,
+                    episode = episode,
+                    requestedResumePositionSeconds = resumePositionSeconds,
+                    selectedAudioTrackIndex = audioTrackIndex,
+                    forceH264 = forceH264,
+                    decoders = decoders,
+                    remuxStart = start
+                )
+                loadResolvedStream(p, episode, aligned, audioTrackIndex, subtitleTrackIndex, wasPlaying, currentSpeed)
+            }
+            return
+        }
+        loadResolvedStream(p, episode, resolved, audioTrackIndex, subtitleTrackIndex, wasPlaying, currentSpeed)
+    }
+
+    private fun loadResolvedStream(
+        p: Player,
+        episode: Episode,
+        resolved: ResolvedStream,
+        audioTrackIndex: Int,
+        subtitleTrackIndex: Int,
+        wasPlaying: Boolean,
+        currentSpeed: Float
+    ) {
 
         currentStreamIsDirect = resolved.isDirectPlay
         clientSelectsTracks = resolved.clientSelectsTracks
@@ -1188,6 +1237,10 @@ class PlayerViewModel @Inject constructor(
         setPlaybackSpeed(restore)
     }
 
+    fun setFitMode(mode: VideoFitMode) {
+        _playerState.update { it.copy(videoFitMode = mode) }
+    }
+
     fun toggleFitMode() {
         val next = when (_playerState.value.videoFitMode) {
             VideoFitMode.FIT -> VideoFitMode.ZOOM
@@ -1610,6 +1663,7 @@ class PlayerViewModel @Inject constructor(
         player?.removeListener(playerListener)
         stopProgressTracker()
         pendingSeekJob?.cancel()
+        remuxStartJob?.cancel()
         nextCountdownJob?.cancel()
         retry503Job?.cancel()
         retry503Job = null
@@ -1658,6 +1712,7 @@ class PlayerViewModel @Inject constructor(
         const val UP_NEXT_COUNTDOWN_SECONDS = 10
         const val END_GUARD_SECONDS = 30f
         const val MAX_NETWORK_RETRIES = 3
+        const val REMUX_START_TIMEOUT_MS = 2_500L
         const val NETWORK_RETRY_DELAY_MS = 1_500L
 
         /** No raw file, but audio support is still asked of the device so the server converts what it must. */

@@ -18,6 +18,9 @@ data class ResolvedStream(
     val clientSelectsTracks: Boolean = false
 )
 
+/** Real start of a remux: the stream begins at [offsetSeconds] when the server is asked for [requestSeconds]. */
+data class RemuxStart(val offsetSeconds: Float, val requestSeconds: Float)
+
 object StreamResolver {
 
     /**
@@ -85,7 +88,8 @@ object StreamResolver {
         selectedAudioTrackIndex: Int = 0,
         needsDownmix: Boolean = false,
         forceH264: Boolean = false,
-        decoders: VideoDecoderSupport = VideoDecoderSupport.None
+        decoders: VideoDecoderSupport = VideoDecoderSupport.None,
+        remuxStart: RemuxStart? = null
     ): ResolvedStream {
         if (canRawDirectPlay(episode, decoders, needsDownmix, forceH264)) {
             // Range requests handle every seek; the container's own tracks are selected by the player
@@ -138,13 +142,17 @@ object StreamResolver {
             )
         } else {
             // Remux / Transcode: Server FFmpeg starts from the requested position
-            val startOffset = if (requestedResumePositionSeconds > 2f) requestedResumePositionSeconds else 0f
+            val wantedStart = if (requestedResumePositionSeconds > 2f) requestedResumePositionSeconds else 0f
+            // A copy remux begins at the keyframe before the target: the clock (subtitles, progress) must start
+            // there too, or everything runs up to a GOP early.
+            val startOffset = if (wantedStart > 0f && remuxStart != null) remuxStart.offsetSeconds else wantedStart
+            val startRequest = if (wantedStart > 0f && remuxStart != null) remuxStart.requestSeconds else wantedStart
             val audioParam = resolveAudioTrackBackendParam(episode, selectedAudioTrackIndex)
 
             val url = ServerUrlResolver.buildStreamUrl(
                 baseUrl = baseUrl,
                 episodeId = episode.id,
-                startSeconds = if (startOffset > 0f) startOffset else null,
+                startSeconds = if (startRequest > 0f) startRequest else null,
                 audioTrack = audioParam,
                 forceH264 = forceH264,
                 downmixStereo = convertAudio

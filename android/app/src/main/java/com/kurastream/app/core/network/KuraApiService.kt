@@ -62,6 +62,14 @@ interface KuraApiService {
     @GET("api/episodes/{id}")
     suspend fun getEpisodeDetails(@Path("id") episodeId: String): EpisodeDto
 
+    /** Where a remux asked to start at [start] really begins (the keyframe before it). */
+    @GET("api/stream/{id}/availability")
+    suspend fun getStreamAvailability(
+        @Path("id") episodeId: String,
+        @Query("start") start: Float,
+        @Query("audio") audioTrack: Int? = null
+    ): StreamAvailabilityDto
+
     // Subtitles
     @GET("api/subtitles/{episodeId}/{track}")
     @Streaming
