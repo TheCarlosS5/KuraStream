@@ -8,6 +8,12 @@ import android.media.MediaFormat
 fun interface VideoDecoderSupport {
     fun canDecode(codec: String, bitDepth: Int): Boolean
 
+    /**
+     * Whether the device has a decoder for this audio codec. An unsupported audio track does not fail in ExoPlayer:
+     * the video simply plays without sound, so it has to be known before choosing the raw file.
+     */
+    fun canDecodeAudio(codec: String): Boolean = true
+
     companion object {
         /** Nothing is assumed decodable: the server converts everything (the behaviour before direct play). */
         val None = VideoDecoderSupport { _, _ -> false }
@@ -33,6 +39,32 @@ object DeviceVideoDecoders : VideoDecoderSupport {
             }
         }
     }
+
+    @Synchronized
+    override fun canDecodeAudio(codec: String): Boolean {
+        val name = codec.lowercase().trim()
+        if (name.isEmpty() || name in UNIVERSAL_AUDIO) return true
+        val mime = OPTIONAL_AUDIO_MIMES[name] ?: return false
+        return cache.getOrPut("audio/$name") {
+            try {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                    !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    /** Decoders every Android version this app supports ships with. */
+    private val UNIVERSAL_AUDIO = setOf("aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s24le")
+
+    /** Dolby and ALAC decoders are licensed per device: many phones (and most custom ROMs) have none. */
+    private val OPTIONAL_AUDIO_MIMES = mapOf(
+        "ac3" to MediaFormat.MIMETYPE_AUDIO_AC3,
+        "eac3" to MediaFormat.MIMETYPE_AUDIO_EAC3,
+        "alac" to "audio/alac"
+    )
 
     private fun query(codec: String, bitDepth: Int): Boolean {
         val mime = mimeFor(codec) ?: return false

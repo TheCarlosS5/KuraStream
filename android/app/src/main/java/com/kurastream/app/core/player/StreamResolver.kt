@@ -66,7 +66,13 @@ object StreamResolver {
         if (!decoders.canDecode(codec, bitDepth)) return false
         val audioCodecs = episode.audioTracks.map { it.codec.lowercase().trim() }
             .ifEmpty { listOf(episode.audioCodec.lowercase().trim()) }
-        return audioCodecs.all { it.isEmpty() || it in RAW_AUDIO_CODECS }
+        return audioCodecs.all { it.isEmpty() || (it in RAW_AUDIO_CODECS && decoders.canDecodeAudio(it)) }
+    }
+
+    /** Codec of the track that will be heard (the selected one, or the file's first). */
+    private fun selectedAudioCodec(episode: Episode, selectedAudioTrackIndex: Int): String {
+        val track = episode.audioTracks.getOrNull(selectedAudioTrackIndex) ?: episode.audioTracks.firstOrNull()
+        return (track?.codec ?: episode.audioCodec).lowercase().trim()
     }
 
     /**
@@ -98,10 +104,18 @@ object StreamResolver {
             )
         }
 
+        // Audio the phone cannot decode (E-AC3 without a Dolby decoder) would play silently: the server converts
+        // it to AAC while copying the video, which is cheap.
+        // An MKV is remuxed anyway (and non-AAC audio converted with it); only a file the server would otherwise
+        // send untouched needs to be told.
+        val serverConvertsAudio = !decoders.canDecodeAudio(selectedAudioCodec(episode, selectedAudioTrackIndex)) &&
+            episode.container.lowercase().trim() in setOf("mp4", "m4v", "webm")
+        val convertAudio = needsDownmix || serverConvertsAudio
+
         val isDirect = canDirectPlay(
             episode = episode,
             selectedAudioTrackIndex = selectedAudioTrackIndex,
-            needsDownmix = needsDownmix,
+            needsDownmix = convertAudio,
             forceH264 = forceH264
         )
 
@@ -133,7 +147,7 @@ object StreamResolver {
                 startSeconds = if (startOffset > 0f) startOffset else null,
                 audioTrack = audioParam,
                 forceH264 = forceH264,
-                downmixStereo = needsDownmix
+                downmixStereo = convertAudio
             )
             ResolvedStream(
                 streamUrl = url,

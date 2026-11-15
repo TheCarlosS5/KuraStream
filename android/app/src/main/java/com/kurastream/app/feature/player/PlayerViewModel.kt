@@ -65,6 +65,10 @@ class PlayerViewModel @Inject constructor(
     private var baseUrl: String = ""
     private var userPreferences = UserSessionPreferences()
     private var hasAppliedCodecFallback = false
+
+    /** The raw file failed on this device once: the rest of the episode goes through the server's remux. */
+    private var rawDirectDisabled = false
+    private var networkRetries = 0
     private var lastSavedProgress = 0f
     private var speedBeforeTemporary2x: Float? = null
 
@@ -123,6 +127,7 @@ class PlayerViewModel @Inject constructor(
                         (playerDur / 1000f).coerceAtLeast(0f)
                     }
                     hasRetried503 = false
+                    networkRetries = 0
                     // Playing again (e.g. after picking another track while waiting): a pending 503
                     // retry would restart the stream that just recovered.
                     retry503Job?.cancel()
@@ -475,7 +480,7 @@ class PlayerViewModel @Inject constructor(
             requestedResumePositionSeconds = resumePositionSeconds,
             selectedAudioTrackIndex = audioTrackIndex,
             forceH264 = forceH264,
-            decoders = com.kurastream.app.core.player.DeviceVideoDecoders
+            decoders = if (rawDirectDisabled) RemuxOnlyDecoders else com.kurastream.app.core.player.DeviceVideoDecoders
         )
 
         currentStreamIsDirect = resolved.isDirectPlay
@@ -486,7 +491,13 @@ class PlayerViewModel @Inject constructor(
             it.copy(
                 streamStartOffsetSeconds = resolved.streamStartOffsetSeconds,
                 positionSeconds = 0f,
-                absolutePositionSeconds = resolved.streamStartOffsetSeconds,
+                // A direct stream starts at 0 and seeks: until that seek lands, the target is where "we are".
+                // (Reporting 0 here sent a retry, a fallback or a second track change back to the beginning.)
+                absolutePositionSeconds = if (resolved.requiresInternalSeek) {
+                    resolved.targetSeekPositionSeconds
+                } else {
+                    resolved.streamStartOffsetSeconds
+                },
                 isBuffering = true
             )
         }
@@ -528,9 +539,14 @@ class PlayerViewModel @Inject constructor(
 
         // A raw file carries every subtitle track of its own too: only the sideloaded one (or none) may show.
         // Anything chosen for the previous item must not leak into this one, hence the reset.
+        // Raw file: ask for the chosen audio language up front, so playback does not start on the file's default
+        // track and switch a moment later (applyClientTrackSelection still settles same-language tracks).
+        val wantedAudioLanguage = episode.audioTracks.getOrNull(audioTrackIndex)?.language?.trim()
+            ?.takeIf { clientSelectsTracks && it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_AUDIO)
             .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
+            .setPreferredAudioLanguage(wantedAudioLanguage)
             .setTrackTypeDisabled(
                 androidx.media3.common.C.TRACK_TYPE_TEXT,
                 clientSelectsTracks && !sideloadedSubtitleWanted
@@ -586,8 +602,23 @@ class PlayerViewModel @Inject constructor(
     }
 
     private fun handlePlaybackError(error: PlaybackException, episode: Episode) {
-        val isDecoderFailure = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+        // 3xxx = the container could not be parsed, 4xxx = a decoder failed or refused the format,
+        // 5xxx = the audio output failed. All of them mean "this device cannot play the file as it is".
+        val isDeviceFailure = error.errorCode in 3000..5999
+        val isDecoderFailure = error.errorCode in 4000..4999
+
+        if (isDeviceFailure && clientSelectsTracks && !rawDirectDisabled) {
+            // First step down: the server remuxes (video copied, audio to AAC). Far cheaper than a transcode.
+            rawDirectDisabled = true
+            setupPlayerInstance(
+                episode = episode,
+                resumePositionSeconds = _playerState.value.absolutePositionSeconds,
+                audioTrackIndex = _playerState.value.selectedAudioTrackIndex,
+                subtitleTrackIndex = _playerState.value.selectedSubtitleTrackIndex,
+                forceH264 = hasAppliedCodecFallback
+            )
+            return
+        }
 
         if (isDecoderFailure && !hasAppliedCodecFallback) {
             hasAppliedCodecFallback = true
@@ -655,6 +686,27 @@ class PlayerViewModel @Inject constructor(
                 }
                 return
             }
+        }
+
+        // A Wi-Fi hiccup after ExoPlayer's own retries: reconnect where it stopped instead of ending on an error.
+        val isNetworkFailure = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+        if (isNetworkFailure && networkRetries < MAX_NETWORK_RETRIES) {
+            networkRetries++
+            _playerState.update { it.copy(isBuffering = true) }
+            retry503Job?.cancel()
+            retry503Job = viewModelScope.launch {
+                delay(NETWORK_RETRY_DELAY_MS * networkRetries)
+                setupPlayerInstance(
+                    episode = episode,
+                    resumePositionSeconds = _playerState.value.absolutePositionSeconds,
+                    audioTrackIndex = _playerState.value.selectedAudioTrackIndex,
+                    subtitleTrackIndex = _playerState.value.selectedSubtitleTrackIndex,
+                    forceH264 = hasAppliedCodecFallback
+                )
+            }
+            return
         }
 
         val msg = when (error.errorCode) {
@@ -1412,6 +1464,7 @@ class PlayerViewModel @Inject constructor(
     fun retryPlayback() {
         val ep = _playerState.value.episode
         hasRetried503 = false
+        networkRetries = 0
         _playerState.update { it.copy(errorMessage = null, isTranscodingBusy = false, retryAfterSeconds = null) }
 
         player?.removeListener(playerListener)
@@ -1604,6 +1657,14 @@ class PlayerViewModel @Inject constructor(
         const val REMUX_SEEK_DEBOUNCE_MS = 400L
         const val UP_NEXT_COUNTDOWN_SECONDS = 10
         const val END_GUARD_SECONDS = 30f
+        const val MAX_NETWORK_RETRIES = 3
+        const val NETWORK_RETRY_DELAY_MS = 1_500L
+
+        /** No raw file, but audio support is still asked of the device so the server converts what it must. */
+        val RemuxOnlyDecoders = object : VideoDecoderSupport {
+            override fun canDecode(codec: String, bitDepth: Int) = false
+            override fun canDecodeAudio(codec: String) = DeviceVideoDecoders.canDecodeAudio(codec)
+        }
         const val MAX_PARTY_MESSAGES = 150
     }
 }

@@ -358,6 +358,35 @@ class StreamResolverTest {
         assertEquals(0f, resolved.streamStartOffsetSeconds, 0.001f)
     }
 
+    private val noDolby = object : VideoDecoderSupport {
+        override fun canDecode(codec: String, bitDepth: Int) = codec == "h264" && bitDepth <= 8
+        override fun canDecodeAudio(codec: String) = codec != "eac3" && codec != "ac3"
+    }
+
+    @Test
+    fun `mkv with eac3 audio is remuxed by the server when the device has no dolby decoder`() {
+        val resolved = StreamResolver.resolvePlaybackStream("http://h", mkv("h264", audioCodec = "eac3"), 300f, 0, decoders = noDolby)
+        assertFalse(resolved.isDirectPlay)
+        assertFalse(resolved.clientSelectsTracks)
+        assertFalse(resolved.streamUrl.contains("direct=1"))
+        assertFalse(resolved.streamUrl.contains("transcode=1"))
+        assertEquals(300f, resolved.streamStartOffsetSeconds, 0.001f)
+    }
+
+    @Test
+    fun `mkv with aac audio still plays raw on a device without dolby`() {
+        val resolved = StreamResolver.resolvePlaybackStream("http://h", mkv("h264"), 300f, 0, decoders = noDolby)
+        assertTrue(resolved.clientSelectsTracks)
+    }
+
+    @Test
+    fun `mp4 with eac3 audio asks the server to convert the audio when the device cannot decode it`() {
+        val mp4 = mkv("h264", audioCodec = "eac3").copy(container = "mp4")
+        val resolved = StreamResolver.resolvePlaybackStream("http://h", mp4, 0f, 0, decoders = noDolby)
+        assertFalse(resolved.isDirectPlay)
+        assertTrue(resolved.streamUrl.contains("downmix=stereo"))
+    }
+
     @Test
     fun `hi10p h264 falls back to the server when the device cannot decode it`() {
         val resolved = StreamResolver.resolvePlaybackStream("http://h", mkv("h264", 10), 0f, 0, decoders = hevcOnly)
