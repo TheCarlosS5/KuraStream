@@ -27,10 +27,13 @@ try {
     assert(is_file($src), 'test video could not be generated');
 
     assert(FfmpegScanner::keyframeAtOrBefore($src, 0) === 0.0);
-    assert(abs(FfmpegScanner::keyframeAtOrBefore($src, 5) - 0.0) < 0.01);
-    assert(abs(FfmpegScanner::keyframeAtOrBefore($src, 10) - 10.0) < 0.01, 'a keyframe exactly at the target is the answer');
-    assert(abs(FfmpegScanner::keyframeAtOrBefore($src, 37) - 30.0) < 0.01);
-    assert(abs(FfmpegScanner::keyframeAtOrBefore($src, 59.5) - 50.0) < 0.01);
+    // Older ffmpeg builds mux the B-frame delay into the MKV, so the first keyframe sits a few frames after the
+    // container start instead of exactly at 0. Keyframes are checked relative to that first one.
+    $first = FfmpegScanner::keyframeAtOrBefore($src, 5);
+    assert($first !== null && $first >= 0.0 && $first < 0.2, 'the first keyframe is at the start, got ' . var_export($first, true));
+    assert(abs(FfmpegScanner::keyframeAtOrBefore($src, $first + 10.0) - ($first + 10.0)) < 0.01, 'a keyframe exactly at the target is the answer');
+    assert(abs(FfmpegScanner::keyframeAtOrBefore($src, 37) - ($first + 30.0)) < 0.01);
+    assert(abs(FfmpegScanner::keyframeAtOrBefore($src, 59.5) - ($first + 50.0)) < 0.01);
 
     // Same flags as PlayerController::streamVideo's copy remux.
     $keyframe = FfmpegScanner::keyframeAtOrBefore($src, 37);

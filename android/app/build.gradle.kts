@@ -93,6 +93,11 @@ android {
 }
 
 dependencies {
+    // Guava arrives transitively (Media3, Hilt). Versions before 33.7.2 are affected by GHSA-xxph-c9ww-hj94.
+    constraints {
+        implementation("com.google.guava:guava:33.7.2-android")
+    }
+
     // Core Android & Lifecycle
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

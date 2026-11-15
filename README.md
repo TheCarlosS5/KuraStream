@@ -2,6 +2,8 @@
 
 KuraStream is a self-hosted, cloud-native anime and media streaming platform engineered for personal collections and home servers. It combines a cinematic web experience with real-time synchronized playback (Watch Party), multi-user profile isolation, and on-the-fly media transcoding.
 
+> **Documentation**: the full index is in [docs/README.md](docs/README.md) (backend and API map, maintenance, deployment, Android).
+
 ---
 
 ## Architecture Overview
@@ -167,6 +169,16 @@ graph TD
 | `TMDB_READ_TOKEN` | Optional TMDB v4 API Read Access Token for metadata scraping | None |
 | `ALLOWED_ORIGINS` | Comma-separated CORS allowed origins | `localhost, LAN` |
 | `TRUSTED_PROXIES` | Comma-separated list of trusted reverse proxy IPs | None |
+| `APP_TIMEZONE` | Time zone for calendar weekdays, e.g. `America/Bogota` | `UTC` |
+| `RATE_LIMIT_MULTIPLIER` | Scales the per-address request limits (PIN attempts are never scaled) | `1` |
+| `JOBS_MODE` | Who runs slow work: `auto` (queue only while the worker is alive), `queue`, `inline` | `auto` |
+| `TRANSCODE_MAX_WORKERS` | Parallel ffmpeg streams | half the CPU cores, at least 2 |
+| `KURA_MAX_VIDEO_ENCODES` | Video re-encodes allowed at once (remuxes are not counted) | `1` |
+| `SUBTITLE_MAX_PROCS` | Parallel ffmpeg subtitle extractions | `3` |
+| `SUBTITLE_CACHE_DIR` | Where extracted subtitles and fonts are cached | system temp dir |
+| `BACKUP_DIR` / `BACKUP_KEEP` | Folder for the worker's database backups and how many to keep | `./backups` / `7` |
+| `X_ACCEL` | `1` / `0` forces or disables `X-Accel-Redirect` (auto-detected behind nginx) | auto |
+| `KURA_USE_DIST` | `0` serves the readable sources even when `frontend/dist/` exists | dist when built |
 
 ### Administrator Authentication & Docker Behavior
 
@@ -198,7 +210,8 @@ KuraStream/
 │   ├── js/
 │   │   ├── main.js               # Canonical application entrypoint
 │   │   ├── core/                 # Core utilities (API client, auth, router, state, UI)
-│   │   └── features/             # Domain modules (catalog, player, profiles, admin)
+│   │   ├── modules/              # Domain modules (catalog, party, navigation, admin panels)
+│   │   └── features/player/      # Player controller
 │   ├── player.js                 # Video playback engine & SubtitlesOctopus integration
 │   ├── sw.js                     # Service worker with offline precaching
 │   └── manifest.json             # PWA web manifest
@@ -209,7 +222,13 @@ KuraStream/
 │   ├── controllers/              # Domain controllers (Auth, Show, Player, Party, Admin)
 │   ├── middleware/               # Auth token verification and atomic rate limiting
 │   ├── migrations/               # Versioned SQL database migrations
-│   └── services/                 # Scrapers, migration manager, and transcode limiter
+│   ├── services/                 # Scanner, scrapers, intro detection, job queue, backups, migrations
+│   ├── scripts/                  # Console commands (season sync, intro state, nginx headers)
+│   └── worker.php                # Background worker (queued jobs and periodic chores)
+├── android/                      # Native Android app (Kotlin, Compose, Media3)
+├── deploy/                       # nginx, PHP-FPM and systemd templates + deployment guide
+├── docs/                         # Documentation (start at docs/README.md)
+├── scripts/                      # Build, setup, backup restore and maintenance scripts
 ├── tests/                        # Unified automated test suite (PHP & Node.js)
 ├── .github/workflows/            # CI workflows (Security audit & test automation)
 ├── Dockerfile                    # Unprivileged single-stage container build

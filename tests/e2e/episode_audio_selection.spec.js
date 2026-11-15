@@ -125,7 +125,7 @@ test.describe('Episode Detail Modal - Audio Selection & Language Normalization',
     await expect(modal).toBeVisible();
 
     // 4. Verify Episode Header & Synopsis
-    await expect(page.locator('#ep-detail-number')).toHaveText('Temporada 1 • Capítulo 1');
+    await expect(page.locator('#ep-detail-number')).toHaveText('Temporada 1 • Episodio 1');
     await expect(page.locator('#ep-detail-title')).toHaveText('Reencarnación sin empleo');
 
     // 5. Verify Audio Selection: Clean language names are displayed, NOT raw "GATON"

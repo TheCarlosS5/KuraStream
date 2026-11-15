@@ -58,3 +58,19 @@ kurastream_dump.sql
 
 # Python caches
 __pycache__/
+
+# One-off Debian setup helpers: they hardcode the SSH/sudo password
+scripts/check_services.py
+scripts/check_wifi.py
+scripts/configure_and_verify_debian.py
+scripts/finish_install.py
+scripts/import_db_debian.py
+scripts/inspect_debian.py
+scripts/install_packages.py
+scripts/proxy_server.py
+scripts/setup_db_debian.py
+scripts/test_apt_update.py
+scripts/test_hotspot.py
+scripts/test_stream_transfer.py
+scripts/transfer_all_to_debian.py
+scripts/wait_apt.py
