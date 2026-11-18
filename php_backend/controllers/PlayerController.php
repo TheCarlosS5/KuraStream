@@ -135,6 +135,46 @@ class TranscodeLimiter {
         }
     }
 
+    /** @var resource|null */
+    private static $encodeLock = null;
+
+    /**
+     * Re-encoding video (HEVC and friends -> H.264) is the one job that can saturate the home server's
+     * two cores; plain remuxes stay under the general limit. Defaults to one encode at a time.
+     */
+    public static function acquireEncodeSlot(int $timeoutSeconds = 2): bool {
+        $max = max(1, (int)(getenv('KURA_MAX_VIDEO_ENCODES') ?: 1));
+        $slotDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'kura_transcode_slots';
+        if (!is_dir($slotDir)) {
+            @mkdir($slotDir, 0777, true);
+        }
+        $start = time();
+        do {
+            for ($i = 0; $i < $max; $i++) {
+                $fp = @fopen($slotDir . DIRECTORY_SEPARATOR . "encode_{$i}.lock", 'c+');
+                if ($fp && flock($fp, LOCK_EX | LOCK_NB)) {
+                    self::$encodeLock = $fp;
+                    return true;
+                }
+                if ($fp) {
+                    fclose($fp);
+                }
+            }
+            if ($timeoutSeconds > 0) {
+                usleep(100000);
+            }
+        } while (time() - $start < $timeoutSeconds);
+        return false;
+    }
+
+    public static function releaseEncodeSlot(): void {
+        if (self::$encodeLock) {
+            @flock(self::$encodeLock, LOCK_UN);
+            @fclose(self::$encodeLock);
+            self::$encodeLock = null;
+        }
+    }
+
     /** Whether a live stream of this session key currently holds a slot (so its next stream will take it over). */
     public static function sessionHoldsSlot(string $sessionKey): bool {
         $slotDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'kura_transcode_slots';
@@ -218,6 +258,7 @@ class PlayerController {
         if (!in_array($codec, ['', 'h264', 'avc1', 'avc'], true)) {
             return 8; // transcoded anyway
         }
+        if (!kuraMediaProcessingAllowed()) return 8;
         $format = FfmpegScanner::probeVideoFormat($realPath);
         if ($format === null) {
             return 8;
@@ -226,6 +267,55 @@ class PlayerController {
             DbHelper::setEpisodeVideoFormat($ep['id'], $format['pix_fmt'], $format['bit_depth']);
         }
         return $format['bit_depth'];
+    }
+
+    /** Resolve a station-prepared audio variant without changing native players' multi-track file. */
+    public static function resolvePreparedAudio(array $ep, string $realPath, array $query): array {
+        $result = ['episode' => $ep, 'path' => $realPath, 'query' => $query];
+        if (($query['direct'] ?? '') === '1') return $result;
+        $audio = SubtitleCache::trackOrdinal($query['audio'] ?? 0);
+        if ($audio === null || $audio <= 0) return $result;
+        $tracks = $ep['audio_tracks'] ?? [];
+        if (is_string($tracks)) $tracks = json_decode($tracks, true);
+        if (!is_array($tracks)) return $result;
+        $prepared = false;
+        $selected = null;
+        foreach ($tracks as $position => $track) {
+            if (!is_array($track)) continue;
+            $prepared = $prepared || ($track['prepared_profile'] ?? '') === 'h264-aac-stereo-v1';
+            if (SubtitleCache::trackOrdinal($track['track_number'] ?? $position) === $audio) {
+                $selected = $track;
+            }
+        }
+        if (!$prepared) return $result;
+        if (!$selected || ($selected['prepared_profile'] ?? '') !== 'h264-aac-stereo-v1') {
+            jsonError('Pista de audio preparada no disponible', 404);
+        }
+        $relative = $selected['prepared_path'] ?? null;
+        $library = realpath(LIBRARY_DIR);
+        $mainRelative = $library ? str_replace('\\', '/', substr($realPath, strlen($library) + 1)) : '';
+        $mainParts = explode('/', $mainRelative);
+        $parts = is_string($relative) ? explode('/', $relative) : [];
+        if (!$library || count($mainParts) < 3 || $mainParts[0] !== 'Prepared'
+            || !is_string($relative) || preg_match('/[\x00-\x1f\x7f\\\\:]/', $relative)
+            || count($parts) < 3 || $parts[0] !== 'Prepared' || $parts[1] !== $mainParts[1]
+            || array_intersect($parts, ['', '.', '..'])
+            || strtolower(pathinfo($relative, PATHINFO_EXTENSION)) !== 'mp4') {
+            jsonError('Ruta de audio preparado no válida', 404);
+        }
+        $packageRoot = realpath($library . DIRECTORY_SEPARATOR . 'Prepared' . DIRECTORY_SEPARATOR . $mainParts[1]);
+        $variant = realpath($library . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative));
+        if (!$packageRoot || !$variant || !is_file($variant)
+            || !str_starts_with($variant, $packageRoot . DIRECTORY_SEPARATOR)
+            || !str_starts_with($variant, $library . DIRECTORY_SEPARATOR)) {
+            jsonError('Archivo de audio preparado no disponible', 404);
+        }
+        // The original container index does not identify the variant's only audio stream.
+        $selected['track_number'] = 0;
+        unset($selected['index']);
+        $ep['audio_tracks'] = [$selected];
+        $query['audio'] = 0;
+        return ['episode' => $ep, 'path' => $variant, 'query' => $query];
     }
 
     /**
@@ -273,12 +363,29 @@ class PlayerController {
 
     /** The internal nginx URI (`/_media/...`) of a library file, or null when it lies outside the library. */
     public static function accelUri(string $realPath, string $realLibrary): ?string {
-        $prefix = rtrim($realLibrary, '/\\') . DIRECTORY_SEPARATOR;
-        if (!str_starts_with($realPath, $prefix)) {
+        $pathNorm = str_replace('\\', '/', $realPath);
+        $libNorm = rtrim(str_replace('\\', '/', $realLibrary), '/');
+        $prefix = ($libNorm === '' ? '/' : $libNorm . '/');
+
+        $matches = (PHP_OS_FAMILY === 'Windows')
+            ? (stripos($pathNorm, $prefix) === 0)
+            : str_starts_with($pathNorm, $prefix);
+
+        if (!$matches) {
             return null;
         }
-        $rel = str_replace('\\', '/', substr($realPath, strlen($prefix)));
-        return '/_media/' . implode('/', array_map('rawurlencode', explode('/', $rel)));
+
+        $rel = substr($pathNorm, strlen($prefix));
+        if ($rel === '') {
+            return null;
+        }
+
+        $segments = explode('/', $rel);
+        if (in_array('..', $segments, true) || in_array('.', $segments, true)) {
+            return null;
+        }
+
+        return '/_media/' . implode('/', array_map('rawurlencode', $segments));
     }
 
     /** A stable key for "this viewer's current stream of this episode" (the player sends a per-instance `session`). */
@@ -290,6 +397,13 @@ class PlayerController {
         return $episodeId . '|ip:' . RateLimiter::getClientIp();
     }
 
+    private static function needsVideoTranscode(array $episode, string $path, array $query): bool {
+        $codec = strtolower($episode['video_codec'] ?? '');
+        $forced = is_string($query['codec'] ?? null) && strtolower($query['codec']) === 'h264';
+        return $forced || self::resolveBitDepth($episode, $path) > 8
+            || !in_array($codec, ['', 'h264', 'avc1', 'avc'], true);
+    }
+
     /** GET /api/stream/{id}/availability: how the episode would be served and whether a transcode slot is free. */
     public static function streamAvailability(string $episodeId): void {
         self::authorizeStreamAccess($episodeId);
@@ -297,12 +411,22 @@ class PlayerController {
         if (!$ep) {
             jsonError('Episodio no encontrado en el catálogo', 404);
         }
+        if (!empty($ep['show_id'])) {
+            self::checkKidsModeAccess($ep['show_id']);
+        }
         $realPath = realpath($ep['filepath'] ?? '');
         $realLibrary = realpath(LIBRARY_DIR);
         if (!$realPath || !is_file($realPath) || !$realLibrary || !str_starts_with($realPath, rtrim($realLibrary, '/\\') . DIRECTORY_SEPARATOR)) {
             jsonError('Archivo de video no disponible', 404);
         }
-        $direct = self::canDirectPlay($ep, $realPath, $_GET);
+        $prepared = self::resolvePreparedAudio($ep, $realPath, $_GET);
+        $ep = $prepared['episode'];
+        $realPath = $prepared['path'];
+        $streamQuery = $prepared['query'];
+        $direct = self::canDirectPlay($ep, $realPath, $streamQuery);
+        if (!$direct && !kuraMediaProcessingAllowed()) {
+            jsonError(KURA_MEDIA_PREPARATION_MESSAGE, 409, ['code' => 'MEDIA_PREPARATION_REQUIRED']);
+        }
         $active = TranscodeLimiter::getActiveWorkerCount();
         $max = TranscodeLimiter::maxWorkers();
         if (!$direct && FfmpegScanner::getFfmpegPath() === null) {
@@ -313,9 +437,22 @@ class PlayerController {
                 'error' => 'Este servidor no tiene ffmpeg instalado, así que no puede convertir este video. Pide al administrador que lo instale.',
             ], 200);
         }
+        // Where a remux asked to start at ?start= really begins (see FfmpegScanner::keyframeAtOrBefore). The player
+        // restarts the stream there and keeps its clock on it, so subtitles and saved progress stay on time.
+        $keyframe = null;
+        $requestedStart = isset($_GET['start']) && is_numeric($_GET['start']) ? (float)$_GET['start'] : 0.0;
+        $exactStart = !$direct && self::needsVideoTranscode($ep, $realPath, $streamQuery);
+        if (!$direct && !$exactStart && $requestedStart > 0) {
+            $keyframe = FfmpegScanner::keyframeAtOrBefore($realPath, $requestedStart);
+        }
         jsonResponse([
             'success' => true,
             'mode' => $direct ? 'direct' : 'transcode',
+            'start_exact' => $exactStart,
+            'start_keyframe' => $keyframe,
+            // ffmpeg seeks a little before -ss on B-frame video (about 0.13 s), so asking for the keyframe itself
+            // would land one GOP earlier; this request value lands exactly on it.
+            'start_request' => $keyframe !== null && $keyframe > 0 ? round($keyframe + 0.2, 3) : null,
             // A viewer's own seek takes over the slot of the stream it replaces, so it is never "busy" for them.
             'busy' => !$direct && $active >= $max && !TranscodeLimiter::sessionHoldsSlot(self::streamSessionKey($episodeId)),
             'active_transcodes' => $active,
@@ -328,53 +465,61 @@ class PlayerController {
             return;
         }
 
-        // 1. Watch party capability token
+        // 1. Watch party capability token. A stale ticket (room left, episode changed) must not block a
+        // viewer who also sends a valid session: they fall through to the normal account check below.
         $ticket = $_GET['ticket'] ?? ($_GET['capability'] ?? ($_SERVER['HTTP_X_STREAM_CAPABILITY'] ?? null));
         if (!empty($ticket)) {
+            $ticketError = null;
             $cap = AuthMiddleware::verifyToken($ticket);
             if ($cap && ($cap['type'] ?? '') === 'watch_party_stream'
                 && !empty($cap['room_id'])
                 && (!isset($cap['exp']) || $cap['exp'] > time())
             ) {
-                if (empty($cap['member_id'])) {
-                    jsonError('Ticket de sala expirado o miembro inactivo', 403);
-                }
-
-                $member = DbHelper::getPartyMemberById($cap['room_id'], $cap['member_id']);
+                $member = empty($cap['member_id']) ? null : DbHelper::getPartyMemberById($cap['room_id'], $cap['member_id']);
+                $room = null;
                 if (!$member || !DbHelper::isPartyMemberActive($cap['room_id'], $cap['member_id'])) {
-                    jsonError('Ticket de sala expirado o miembro inactivo', 403);
+                    $ticketError = ['Ticket de sala expirado o miembro inactivo', 403];
+                } elseif (!($room = DbHelper::getPartyRoom($cap['room_id'])) || empty($room['episode_id'])) {
+                    $ticketError = ['Sala no encontrada o inactiva', 404];
+                } elseif (DbHelper::isGuestMember($member) && empty($room['allow_guests'])) {
+                    $ticketError = ['Esta sala ya no admite invitados sin cuenta', 403];
+                } elseif ($room['episode_id'] !== $episodeId) {
+                    $ticketError = ['El ticket no corresponde al episodio activo de la sala', 403];
                 }
 
-                $room = DbHelper::getPartyRoom($cap['room_id']);
-                if (!$room || empty($room['episode_id'])) {
-                    jsonError('Sala no encontrada o inactiva', 404);
-                }
-                if (DbHelper::isGuestMember($member) && empty($room['allow_guests'])) {
-                    jsonError('Esta sala ya no admite invitados sin cuenta', 403);
-                }
-                if ($room['episode_id'] !== $episodeId) {
-                    jsonError('El ticket no corresponde al episodio activo de la sala', 403);
-                }
+                if ($ticketError === null) {
+                    $currentProfile = PartyController::validatePartyMemberProfileContext($member);
+                    $isKids = $currentProfile ? !empty($currentProfile['is_kids']) : !empty($member['is_kids']);
+                    $maxLevel = isset($currentProfile['max_rating']) && isset(DbHelper::MAX_RATING_LEVEL[$currentProfile['max_rating']])
+                        ? DbHelper::MAX_RATING_LEVEL[$currentProfile['max_rating']] : null;
 
-                $currentProfile = PartyController::validatePartyMemberProfileContext($member);
-                $isKids = $currentProfile ? !empty($currentProfile['is_kids']) : !empty($member['is_kids']);
-
-                if ($isKids) {
-                    $ep = DbHelper::getEpisode($episodeId);
-                    if ($ep && !empty($ep['show_id'])) {
-                        $show = DbHelper::getShow($ep['show_id']);
-                        if ($show && ShowController::isAdultOrMaturityRestricted($show)) {
-                            jsonError('Contenido restringido por el perfil infantil activo', 403);
+                    if ($isKids || $maxLevel !== null) {
+                        $ep = DbHelper::getEpisode($episodeId);
+                        if ($ep && !empty($ep['show_id'])) {
+                            $show = DbHelper::getShow($ep['show_id']);
+                            if ($show) {
+                                if ($isKids && ShowController::isAdultOrMaturityRestricted($show)) {
+                                    jsonError('Contenido restringido por el perfil infantil activo', 403);
+                                }
+                                if ($maxLevel !== null) {
+                                    $rating = $show['rating_mpaa'] ?? ($show['age_rating'] ?? '');
+                                    if (DbHelper::ratingLevel((string)$rating) > $maxLevel) {
+                                        jsonError('Contenido restringido por el perfil activo', 403);
+                                    }
+                                }
+                            }
                         }
                     }
-                }
 
-                return;
+                    return;
+                }
+            } else {
+                $ticketError = ['Ticket de reproducción inválido o expirado', 403];
             }
-            // An expired or foreign room ticket must not lock out someone who is also signed in (the Android app
-            // sends both): fall back to the session. Without a session the ticket is all there is, and it is refused.
-            if (AuthMiddleware::getBearerToken() === null) {
-                jsonError('Ticket de reproducción inválido o expirado', 403);
+
+            $fallbackToken = AuthMiddleware::getBearerToken();
+            if (empty($fallbackToken) || !AuthMiddleware::verifyToken($fallbackToken)) {
+                jsonError($ticketError[0], $ticketError[1]);
             }
         }
 
@@ -396,8 +541,8 @@ class PlayerController {
 
         $payload = AuthMiddleware::requireProfile();
 
-        // 3. Kids mode check: enforce restriction if active profile is kids
-        if (!empty($payload['is_kids'])) {
+        // 3. Current profile parental checks: kids mode rules and rating caps
+        if (ShowController::isKidsProfileActive() || ShowController::activeMaxLevel() !== null) {
             $ep = DbHelper::getEpisode($episodeId);
             if ($ep && !empty($ep['show_id'])) {
                 self::checkKidsModeAccess($ep['show_id']);
@@ -559,14 +704,20 @@ class PlayerController {
         return sprintf("%d:%02d:%02d.%02d", $h, $m, $s, $cs % 100);
     }
 
+    private static function respondSubtitleUnavailable(string $body = 'Subtitle track not available', string $exceptionMsg = 'Subtitle not found', int $code = 404): void {
+        @http_response_code($code);
+        @header('Content-Type: text/plain; charset=utf-8');
+        @header('Cache-Control: no-store');
+        echo $body;
+        if (defined('TESTING_MODE')) throw new ExitException($exceptionMsg, $code);
+        exit();
+    }
+
     public static function streamSubtitle(string $episodeId, $trackNum = 0): void {
         self::authorizeStreamAccess($episodeId);
         $ep = DbHelper::getEpisode($episodeId);
         if (!$ep || empty($ep['filepath']) || !file_exists($ep['filepath'])) {
-            @header('Content-Type: text/plain; charset=utf-8');
-            echo "";
-            if (defined('TESTING_MODE')) throw new ExitException("Subtitle not found", 404);
-            exit();
+            self::respondSubtitleUnavailable('Subtitle not found', 'Subtitle not found', 404);
         }
 
         if (!empty($ep['show_id'])) {
@@ -574,9 +725,25 @@ class PlayerController {
         }
 
         $filepath = $ep['filepath'];
+        $rawTracks = $ep['subtitle_tracks'] ?? null;
+        $declaredTracks = !empty($rawTracks) ? (is_array($rawTracks) ? $rawTracks : json_decode($rawTracks, true)) : [];
+        $hasDeclaredTracks = is_array($declaredTracks) && count($declaredTracks) > 0;
+
+        $ordinal = SubtitleCache::trackOrdinal($trackNum);
+
         [$t, $trackIndex] = SubtitleCache::resolveTrack($ep, $trackNum);
 
-        if ($t && !empty($t['is_bitmap'])) {
+        // Unknown selector on declared metadata must fail closed with 404
+        if ($hasDeclaredTracks && $t === null) {
+            self::respondSubtitleUnavailable();
+        }
+
+        // Legacy episode with empty metadata only accepts valid non-negative integer positions
+        if (!$hasDeclaredTracks && $ordinal === null) {
+            self::respondSubtitleUnavailable();
+        }
+
+        if ($t && is_array($t) && !empty($t['is_bitmap'])) {
             jsonError('Pista de subtítulos bitmap (PGS/VobSub) no compatible con renderizador de texto libass', 400);
         }
 
@@ -591,61 +758,65 @@ class PlayerController {
             $startOffset = 0.0;
         }
 
-        // External sidecar subtitle check (.ass, .ssa, .srt, .vtt)
-        if ($t && isset($t['source']) && $t['source'] === 'external' && !empty($t['filepath']) && file_exists($t['filepath'])) {
-            $sidecarPath = $t['filepath'];
-            $sidecarExt = strtolower(pathinfo($sidecarPath, PATHINFO_EXTENSION));
-            if ($sidecarExt === 'ass' || $sidecarExt === 'ssa') {
-                @header('Content-Type: text/plain; charset=utf-8');
-                setCorsHeaders();
-                @header('Cache-Control: public, max-age=86400');
-                while (ob_get_level()) { ob_end_clean(); }
-                $content = file_get_contents($sidecarPath);
-                if ($startOffset > 0) $content = self::shiftAssTimestamps($content, $startOffset);
-                echo $content;
-                if (defined('TESTING_MODE')) throw new ExitException("Subtitle stream success", 200, $content);
-                exit();
-            } else {
-                // Convert SRT/VTT to ASS and cache
-                $sidecarCacheFile = SubtitleCache::ensureSidecarAss($sidecarPath);
-                if ($sidecarCacheFile !== null) {
-                    @header('Content-Type: text/plain; charset=utf-8');
-                    setCorsHeaders();
-                    @header('Cache-Control: public, max-age=86400');
-                    while (ob_get_level()) { ob_end_clean(); }
-                    $content = file_get_contents($sidecarCacheFile);
-                    if ($startOffset > 0) $content = self::shiftAssTimestamps($content, $startOffset);
-                    echo $content;
-                    if (defined('TESTING_MODE')) throw new ExitException("Subtitle stream success", 200, $content);
-                    exit();
-                }
+        $serveContent = function (string $content) use ($startOffset): void {
+            @header('Content-Type: text/plain; charset=utf-8');
+            setCorsHeaders();
+            @header('Cache-Control: private, no-cache');
+            while (ob_get_level()) {
+                ob_end_clean();
             }
-        }
-
-        @header('Content-Type: text/plain; charset=utf-8');
-        setCorsHeaders();
-        @header('Cache-Control: public, max-age=86400');
-
-        while (ob_get_level()) {
-            ob_end_clean();
-        }
-
-        // Pre-extracted by the worker in most cases; otherwise extracted now, atomically and with a bounded
-        // number of concurrent ffmpeg processes.
-        $cacheFile = SubtitleCache::ensureTrack($filepath, $trackIndex, $trackNum);
-
-        if ($cacheFile !== null) {
-            $content = file_get_contents($cacheFile);
             if ($startOffset > 0) $content = self::shiftAssTimestamps($content, $startOffset);
             echo $content;
             if (defined('TESTING_MODE')) throw new ExitException("Subtitle stream success", 200, $content);
-        } else {
-            @http_response_code(404);
-            @header('Cache-Control: no-store');
-            echo "Subtitle track not available";
-            if (defined('TESTING_MODE')) throw new ExitException("Subtitle not found", 404);
+            exit();
+        };
+
+        // External sidecar subtitle check (.ass, .ssa, .srt, .vtt)
+        if ($t && is_array($t) && isset($t['source']) && $t['source'] === 'external') {
+            $sidecarPath = (string)($t['filepath'] ?? '');
+            if ($sidecarPath === '' || !is_file($sidecarPath) || !is_readable($sidecarPath)) {
+                self::respondSubtitleUnavailable();
+            }
+
+            $sidecarExt = strtolower(pathinfo($sidecarPath, PATHINFO_EXTENSION));
+            if ($sidecarExt === 'ass' || $sidecarExt === 'ssa') {
+                $content = @file_get_contents($sidecarPath);
+                if ($content === false || $content === '') {
+                    self::respondSubtitleUnavailable();
+                }
+                $serveContent($content);
+            } else {
+                // Convert SRT/VTT to ASS and cache
+                $sidecarCacheFile = SubtitleCache::ensureSidecarAss($sidecarPath);
+                if ($sidecarCacheFile === null) {
+                    self::respondSubtitleUnavailable();
+                }
+                $content = @file_get_contents($sidecarCacheFile);
+                if ($content === false || $content === '') {
+                    self::respondSubtitleUnavailable();
+                }
+                $serveContent($content);
+            }
         }
-        exit();
+
+        // Embedded track handling
+        $effectiveTrackNum = ($t && is_array($t) && isset($t['track_number']) && is_numeric($t['track_number']))
+            ? (int)$t['track_number']
+            : ($ordinal ?? -1);
+        if ($effectiveTrackNum < 0 && $trackIndex === -1) {
+            self::respondSubtitleUnavailable();
+        }
+
+        $cacheFile = SubtitleCache::ensureTrack($filepath, $trackIndex, $effectiveTrackNum);
+        if ($cacheFile === null) {
+            self::respondSubtitleUnavailable();
+        }
+
+        $content = @file_get_contents($cacheFile);
+        if ($content === false || $content === '') {
+            self::respondSubtitleUnavailable();
+        }
+        $serveContent($content);
     }
 
     public static function streamVideo(?string $episodeId = null): void {
@@ -688,10 +859,14 @@ class PlayerController {
             exit();
         }
 
+        $prepared = self::resolvePreparedAudio($ep, $realPath, $_GET);
+        $ep = $prepared['episode'];
+        $realPath = $prepared['path'];
+        $streamQuery = $prepared['query'];
         $ext = strtolower(pathinfo($realPath, PATHINFO_EXTENSION));
         $isMkv = ($ext === 'mkv');
-        $start = isset($_GET['start']) ? (float)$_GET['start'] : 0.0;
-        $audioTrack = isset($_GET['audio']) ? (int)$_GET['audio'] : -1;
+        $start = isset($streamQuery['start']) ? (float)$streamQuery['start'] : 0.0;
+        $audioTrack = isset($streamQuery['audio']) ? (int)$streamQuery['audio'] : -1;
 
         $epData = $ep;
         $tracks = !empty($epData['audio_tracks']) ? (is_array($epData['audio_tracks']) ? $epData['audio_tracks'] : json_decode($epData['audio_tracks'], true)) : [];
@@ -700,12 +875,15 @@ class PlayerController {
         }
 
         // Can we Direct Play using HTTP Range? (container, codec, 8-bit depth, audio track, no offset)
-        $canDirectPlay = self::canDirectPlay($ep, $realPath, $_GET);
+        $canDirectPlay = self::canDirectPlay($ep, $realPath, $streamQuery);
 
         $isHead = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'HEAD';
 
         // If file is not direct-playable (MKV container, seek offset, non-default audio track, or downmix):
         if (!$canDirectPlay) {
+            if (!kuraMediaProcessingAllowed()) {
+                jsonError(KURA_MEDIA_PREPARATION_MESSAGE, 409, ['code' => 'MEDIA_PREPARATION_REQUIRED']);
+            }
             $isPreview = isset($_GET['preview']) || (isset($_SERVER['HTTP_X_PURPOSE']) && $_SERVER['HTTP_X_PURPOSE'] === 'preview');
             if ($isPreview) {
                 @http_response_code(403);
@@ -795,12 +973,7 @@ class PlayerController {
                 }
             }
 
-            $epData = $ep;
-            $videoCodec = strtolower($epData['video_codec'] ?? '');
-            $forceH264 = isset($_GET['codec']) && strtolower($_GET['codec']) === 'h264';
-            $bitDepth = self::resolveBitDepth($ep, $realPath);
-            // Hi10P and deeper H.264 is copied by a plain remux but cannot be decoded by browsers or most phones.
-            $needTranscodeVideo = $forceH264 || $bitDepth > 8 || ($videoCodec !== '' && $videoCodec !== 'h264' && $videoCodec !== 'avc1' && $videoCodec !== 'avc');
+            $needTranscodeVideo = self::needsVideoTranscode($ep, $realPath, $streamQuery);
 
             $vCodecArg = $needTranscodeVideo
                 ? '-vf "scale=min(iw\\,1280):-2" -c:v libx264 -preset ultrafast -tune fastdecode,zerolatency -crf 25 -pix_fmt yuv420p'
@@ -816,7 +989,9 @@ class PlayerController {
             if (!$trackAudioCodec && !empty($tracks[0]['codec'])) {
                 $trackAudioCodec = strtolower($tracks[0]['codec']);
             }
-            $canCopyAudio = !$needsDownmix && ($trackAudioCodec === 'aac' || $trackAudioCodec === 'mp4a');
+            // A copied audio track keeps seek preroll and shifts the mux clock under an accurately cut video.
+            $canCopyAudio = !$needsDownmix && !($needTranscodeVideo && $start > 0)
+                && in_array($trackAudioCodec, ['aac', 'mp4a'], true);
 
             $acArg = $needsDownmix ? '-ac 2 ' : '';
             $afFilter = $needsDownmix
@@ -833,6 +1008,21 @@ class PlayerController {
                 throw new ExitException("Stream remux success", 200, ['cmd' => $cmd, 'needs_downmix' => $needsDownmix]);
             }
 
+            if ($needTranscodeVideo) {
+                if (!TranscodeLimiter::acquireEncodeSlot(3)) {
+                    TranscodeLimiter::releaseSlot();
+                    @http_response_code(503);
+                    @header('Retry-After: 10');
+                    echo "Otro dispositivo está convirtiendo un video en este momento; intenta en unos segundos.";
+                    exit();
+                }
+                register_shutdown_function([TranscodeLimiter::class, 'releaseEncodeSlot']);
+            }
+            // Keep the API, database and other streams responsive while ffmpeg works (Linux only).
+            if (PHP_OS_FAMILY !== 'Windows') {
+                $cmd = 'nice -n 10 ' . $cmd;
+            }
+
             while (ob_get_level()) {
                 ob_end_clean();
             }
@@ -840,22 +1030,59 @@ class PlayerController {
             @ignore_user_abort(true);
 
             // Stream chunks in real-time with managed subprocess lifecycle and timeout
-            $descriptors = [
-                0 => ['pipe', 'r'],
-                1 => ['pipe', 'w'],
-                2 => ['pipe', 'w']
-            ];
+            $stderrFile = null;
+            if (PHP_OS_FAMILY === 'Windows') {
+                $stderrFile = tempnam(sys_get_temp_dir(), 'kura_stream_err_');
+                $descriptors = [
+                    0 => ['pipe', 'r'],
+                    1 => ['pipe', 'w'],
+                    2 => ($stderrFile !== false ? ['file', $stderrFile, 'w'] : ['file', 'NUL', 'w'])
+                ];
+            } else {
+                $descriptors = [
+                    0 => ['pipe', 'r'],
+                    1 => ['pipe', 'w'],
+                    2 => ['pipe', 'w']
+                ];
+            }
+
+            $readStderrTailFile = function () use (&$stderrTail, $stderrFile): void {
+                if ($stderrFile !== null && is_file($stderrFile)) {
+                    clearstatcache(true, $stderrFile);
+                    $size = (int)@filesize($stderrFile);
+                    if ($size > 0) {
+                        $sFp = @fopen($stderrFile, 'rb');
+                        if ($sFp) {
+                            if ($size > 2000) {
+                                @fseek($sFp, $size - 2000);
+                            }
+                            $tail = (string)@fread($sFp, 2000);
+                            if ($tail !== '') {
+                                $stderrTail = substr($stderrTail . $tail, -2000);
+                            }
+                            @fclose($sFp);
+                        }
+                    }
+                }
+            };
 
             $process = @proc_open($cmd, $descriptors, $pipes);
             if (is_resource($process)) {
                 $procStatus = proc_get_status($process);
-                if (!empty($procStatus['pid'])) {
+                $procPid = (int)($procStatus['pid'] ?? 0);
+                if ($procPid > 0) {
                     // A newer stream of this session (a seek) can now stop this ffmpeg instead of waiting for it.
-                    TranscodeLimiter::setProcessPid((int)$procStatus['pid'], $sessionKey);
+                    TranscodeLimiter::setProcessPid($procPid, $sessionKey);
                 }
-                @fclose($pipes[0]);
-                stream_set_blocking($pipes[1], false);
-                stream_set_blocking($pipes[2], false);
+                if (isset($pipes[0]) && is_resource($pipes[0])) {
+                    @fclose($pipes[0]);
+                }
+                if (isset($pipes[1]) && is_resource($pipes[1])) {
+                    stream_set_blocking($pipes[1], false);
+                }
+                if (isset($pipes[2]) && is_resource($pipes[2])) {
+                    stream_set_blocking($pipes[2], false);
+                }
 
                 $streamTimeout = 7200; // 2 hours max per transcode stream
                 $streamStart = time();
@@ -864,17 +1091,20 @@ class PlayerController {
                 $ffmpegExit = null;
 
                 try {
-                    while (!feof($pipes[1])) {
+                    while (is_resource($pipes[1]) && !feof($pipes[1])) {
                         if (connection_aborted() || (time() - $streamStart > $streamTimeout)) {
                             break;
                         }
                         $read = [$pipes[1]];
                         $write = null;
                         $except = null;
-                        // Drain stderr so a chatty ffmpeg can never block on a full pipe; keep the tail for the log.
-                        $errChunk = @fread($pipes[2], 8192);
-                        if ($errChunk !== false && $errChunk !== '') {
-                            $stderrTail = substr($stderrTail . $errChunk, -2000);
+                        // Drain stderr on Linux so a chatty ffmpeg can never block on a full pipe; keep the tail for the log.
+                        // On Windows, stderr is redirected to a temporary file above so the child never blocks.
+                        if (PHP_OS_FAMILY !== 'Windows' && isset($pipes[2]) && is_resource($pipes[2])) {
+                            $errChunk = @fread($pipes[2], 8192);
+                            if ($errChunk !== false && $errChunk !== '') {
+                                $stderrTail = substr($stderrTail . $errChunk, -2000);
+                            }
                         }
                         $numChanged = @stream_select($read, $write, $except, 0, 25000);
                         if ($numChanged > 0) {
@@ -905,6 +1135,7 @@ class PlayerController {
                                 usleep(50000);
                             }
                         }
+                        $readStderrTailFile();
                         if ($ffmpegExit !== 0) {
                             error_log('[KuraStream] ffmpeg produced no video for ' . $episodeId . ' (exit ' . var_export($ffmpegExit, true) . '): ' . trim($stderrTail));
                             @http_response_code(500);
@@ -917,21 +1148,42 @@ class PlayerController {
                         }
                     }
                 } finally {
-                    @fclose($pipes[1]);
-                    @fclose($pipes[2]);
+                    if (isset($pipes[1]) && is_resource($pipes[1])) {
+                        @fclose($pipes[1]);
+                    }
+                    if (isset($pipes[2]) && is_resource($pipes[2])) {
+                        @fclose($pipes[2]);
+                    }
+
+                    // Terminate owned subprocess/tree BEFORE any final reads when aborting or still running
+                    $st = is_resource($process) ? proc_get_status($process) : null;
+                    if ($st && $st['running']) {
+                        FfmpegScanner::terminateProcessTree($procPid > 0 ? $procPid : (int)$st['pid'], $process);
+                    }
+                    if (is_resource($process)) {
+                        @proc_close($process);
+                    }
+
+                    // Read bounded tail from stderr file on Windows, then safely delete it
+                    $readStderrTailFile();
+                    if ($stderrFile !== null && is_file($stderrFile)) {
+                        @unlink($stderrFile);
+                        $stderrFile = null;
+                    }
+
                     if (trim($stderrTail) !== '') {
                         error_log('[KuraStream] ffmpeg stream ' . $episodeId . ': ' . trim($stderrTail));
                     }
 
-                    $status = proc_get_status($process);
-                    if ($status['running']) {
-                        @proc_terminate($process, 9);
-                    }
-                    @proc_close($process);
                     TranscodeLimiter::releaseSlot();
+                    TranscodeLimiter::releaseEncodeSlot();
                 }
             } else {
+                if ($stderrFile !== null && is_file($stderrFile)) {
+                    @unlink($stderrFile);
+                }
                 TranscodeLimiter::releaseSlot();
+                TranscodeLimiter::releaseEncodeSlot();
                 @http_response_code(500);
                 @header('Content-Type: application/json; charset=utf-8');
                 echo json_encode(['error' => 'No se pudo iniciar la conversión del video en el servidor.', 'code' => 'TRANSCODE_FAILED'], JSON_UNESCAPED_UNICODE);
@@ -1057,6 +1309,18 @@ class PlayerController {
             jsonError('Episodio no encontrado', 404);
         }
 
+        if (!empty($ep['show_id'])) {
+            self::checkKidsModeAccess($ep['show_id']);
+        }
+
+        $currentVersion = basename(SubtitleCache::fontsDir($ep['filepath']));
+        $requestedVersion = $_GET['v'] ?? null;
+        if ($requestedVersion !== null && $requestedVersion !== '') {
+            if ($requestedVersion !== $currentVersion) {
+                jsonError('Fuente no encontrada', 404);
+            }
+        }
+
         $cacheDir = SubtitleCache::fontsDir($ep['filepath']);
         $fontPath = $cacheDir . '/' . $cleanFont;
 
@@ -1100,11 +1364,16 @@ class PlayerController {
             jsonError('Episodio no encontrado', 404);
         }
 
+        if (!empty($ep['show_id'])) {
+            self::checkKidsModeAccess($ep['show_id']);
+        }
+
+        $version = basename(SubtitleCache::fontsDir($ep['filepath']));
         $fonts = [];
         foreach (SubtitleCache::ensureFonts($ep['filepath']) as $base) {
             $fonts[] = [
                 'name' => $base,
-                'url' => "/api/episodes/" . urlencode($episodeId) . "/fonts/" . urlencode($base)
+                'url' => "/api/episodes/" . urlencode($episodeId) . "/fonts/" . urlencode($base) . "?v=" . urlencode($version)
             ];
         }
         jsonResponse(['fonts' => $fonts]);

@@ -64,54 +64,218 @@ class FfmpegScanner {
     }
 
     /**
+     * The last video keyframe at or before $seconds (relative to the file start), or null when it cannot be found.
+     * A stream-copy remux started with -ss begins at that keyframe, not at $seconds, and its output timestamps are
+     * shifted to zero, so a player that assumed $seconds would run subtitles and progress early by the gap (often
+     * several seconds with anime GOPs). Only packet headers are read: nothing is decoded.
+     */
+    public static function keyframeAtOrBefore(string $filepath, float $seconds, int $timeoutSeconds = 4): ?float {
+        if ($seconds <= 0) {
+            return 0.0;
+        }
+        // One ffprobe: packet headers around the target plus the container start time (usually 0, which the 20 s
+        // window absorbs when it is not).
+        $from = max(0.0, $seconds - 20);
+        $to = $seconds + 0.05;
+        $cmd = sprintf(
+            '%s -v quiet -select_streams v:0 -show_entries packet=pts_time,flags:format=start_time -read_intervals %s -of csv=p=1 %s',
+            self::ffprobeBin(),
+            // Not escapeshellarg: on Windows it turns '%' into a space. Both ends are formatted numbers.
+            sprintf('%.3F%%%.3F', $from, $to),
+            escapeshellarg($filepath)
+        );
+        $output = self::executeBoundedCommand($cmd, $timeoutSeconds, false);
+        if (!$output) {
+            return null;
+        }
+        $base = 0.0;
+        $keyframes = [];
+        foreach (preg_split('/\R/', trim($output)) as $line) {
+            $parts = explode(',', trim($line));
+            if (($parts[0] ?? '') === 'format' && is_numeric($parts[1] ?? null)) {
+                $base = (float)$parts[1];
+            } elseif (($parts[0] ?? '') === 'packet' && is_numeric($parts[1] ?? null) && str_contains($parts[2] ?? '', 'K')) {
+                $keyframes[] = (float)$parts[1];
+            }
+        }
+        $best = null;
+        foreach ($keyframes as $pts) {
+            $relative = $pts - $base;
+            if ($relative <= $seconds + 0.001 && ($best === null || $relative > $best)) {
+                $best = $relative;
+            }
+        }
+        return $best === null ? null : max(0.0, $best);
+    }
+
+    /**
      * @param bool $mergeStderr false for binary stdout (raw PCM, images): stderr text would corrupt it.
      */
     public static function executeBoundedCommand(string $cmd, int $timeoutSeconds = 15, bool $mergeStderr = true): ?string {
-        $cmdWithRedirect = $mergeStderr ? $cmd . ' 2>&1' : $cmd;
-        $descriptors = [
-            0 => ['pipe', 'r'],
-            1 => ['pipe', 'w']
-        ];
-
-        $process = @proc_open($cmdWithRedirect, $descriptors, $pipes);
-        if (!is_resource($process)) {
+        if (!kuraMediaProcessingAllowed()) return null;
+        $stdoutFile = tempnam(sys_get_temp_dir(), 'kura_ebc_');
+        if ($stdoutFile === false) {
             return null;
         }
 
-        fclose($pipes[0]);
-        stream_set_blocking($pipes[1], false);
+        $process = null;
+        $pipes = [];
 
-        $stdout = '';
-        $startTime = microtime(true);
+        try {
+            $nullDev = (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null');
+            $cmdWithRedirect = $mergeStderr ? $cmd . ' 2>&1' : $cmd;
+            $descriptors = [
+                0 => ['pipe', 'r'],
+                1 => ['file', $stdoutFile, 'w'],
+                2 => ['file', $nullDev, 'w'],
+            ];
 
-        while (true) {
-            $chunk = fread($pipes[1], 8192);
-            if ($chunk !== false && strlen($chunk) > 0) {
-                $stdout .= $chunk;
-            }
-
-            $status = proc_get_status($process);
-            if (!$status['running']) {
-                $remOut = stream_get_contents($pipes[1]);
-                if ($remOut !== false) $stdout .= $remOut;
-                break;
-            }
-
-            if ((microtime(true) - $startTime) > $timeoutSeconds) {
-                @proc_terminate($process, 9);
-                fclose($pipes[1]);
-                proc_close($process);
-                error_log("[FfmpegScanner] Proceso excedió el tiempo límite ({$timeoutSeconds}s): {$cmd}");
+            $process = @proc_open($cmdWithRedirect, $descriptors, $pipes);
+            if (!is_resource($process)) {
                 return null;
             }
 
-            usleep(10000); // 10ms
+            if (isset($pipes[0]) && is_resource($pipes[0])) {
+                fclose($pipes[0]);
+                unset($pipes[0]);
+            }
+
+            $startTime = microtime(true);
+            $timedOut = false;
+
+            while (true) {
+                $status = proc_get_status($process);
+                if (!$status['running']) {
+                    break;
+                }
+
+                if ((microtime(true) - $startTime) > $timeoutSeconds) {
+                    $timedOut = true;
+                    self::terminateProcessTree((int)$status['pid'], $process);
+                    error_log("[FfmpegScanner] Proceso excedió el tiempo límite ({$timeoutSeconds}s): {$cmd}");
+                    break;
+                }
+
+                usleep(10000); // 10ms
+            }
+
+            if ($timedOut) {
+                return null;
+            }
+
+            $output = @file_get_contents($stdoutFile);
+            return $output !== false ? $output : '';
+        } finally {
+            if (!empty($pipes)) {
+                foreach ($pipes as $pipe) {
+                    if (is_resource($pipe)) {
+                        @fclose($pipe);
+                    }
+                }
+            }
+            if (is_resource($process)) {
+                @proc_close($process);
+            }
+            if (is_string($stdoutFile) && file_exists($stdoutFile)) {
+                @unlink($stdoutFile);
+            }
+        }
+    }
+
+    /** @internal Terminate an owned process and its child tree safely. */
+    public static function terminateProcessTree(int $pid, $process = null): void {
+        if (PHP_OS_FAMILY === 'Windows') {
+            if ($pid > 1) {
+                @exec('taskkill /F /T /PID ' . (int)$pid . ' 2>NUL');
+            }
+            if (is_resource($process)) {
+                @proc_terminate($process, 9);
+            }
+            return;
         }
 
-        fclose($pipes[1]);
-        proc_close($process);
+        // On Linux/Unix, find verified descendant PIDs without external dependencies (no pkill/procps)
+        $descendants = self::getDescendantPidsLinux($pid);
+        $toKill = array_reverse($descendants);
+        $toKill[] = $pid;
 
-        return $stdout;
+        foreach ($toKill as $p) {
+            if ($p <= 1) continue;
+            if (function_exists('posix_kill')) {
+                @posix_kill($p, 9);
+            } else {
+                @exec("kill -9 {$p} 2>/dev/null");
+            }
+        }
+
+        if (is_resource($process)) {
+            @proc_terminate($process, 9);
+        }
+    }
+
+    private static function getDescendantPidsLinux(int $rootPid): array {
+        if ($rootPid <= 1) {
+            return [];
+        }
+
+        $descendants = [];
+        $queue = [$rootPid];
+        $visited = [];
+        $foundViaChildren = false;
+
+        while (!empty($queue)) {
+            $current = array_shift($queue);
+            $visited[$current] = true;
+            $childrenFile = "/proc/{$current}/task/{$current}/children";
+            if (is_file($childrenFile) && is_readable($childrenFile)) {
+                $content = @file_get_contents($childrenFile);
+                if ($content !== false && trim($content) !== '') {
+                    $foundViaChildren = true;
+                    foreach (preg_split('/\s+/', trim($content)) as $cpidStr) {
+                        $cpid = (int)$cpidStr;
+                        if ($cpid > 1 && !isset($visited[$cpid])) {
+                            $descendants[] = $cpid;
+                            $queue[] = $cpid;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($foundViaChildren) {
+            return array_values(array_unique($descendants));
+        }
+
+        if (is_dir('/proc')) {
+            $allParents = [];
+            $entries = @scandir('/proc');
+            if (is_array($entries)) {
+                foreach ($entries as $entry) {
+                    if (!ctype_digit($entry)) continue;
+                    $p = (int)$entry;
+                    if ($p <= 1) continue;
+                    $statusFile = "/proc/{$p}/status";
+                    if (is_file($statusFile) && is_readable($statusFile)) {
+                        $s = @file_get_contents($statusFile);
+                        if ($s && preg_match('/^PPid:\s*(\d+)/m', $s, $m)) {
+                            $ppid = (int)$m[1];
+                            $allParents[$ppid][] = $p;
+                        }
+                    }
+                }
+            }
+            $collect = function(int $parent) use (&$collect, &$allParents, &$descendants) {
+                foreach ($allParents[$parent] ?? [] as $child) {
+                    if (!in_array($child, $descendants, true)) {
+                        $descendants[] = $child;
+                        $collect($child);
+                    }
+                }
+            };
+            $collect($rootPid);
+        }
+
+        return array_values(array_unique($descendants));
     }
 
     public static function probeVideo(string $filepath, int $timeoutSeconds = 15): array {
@@ -252,6 +416,7 @@ class FfmpegScanner {
     }
 
     /**
+     * Dumps each font attachment to an explicit path (no chdir: concurrent requests share the process cwd).
      * @param bool|null $finished set to whether ffmpeg ran to the end (false on a timeout or when it could not start);
      *                            ffmpeg exits non-zero here ("no output file"), so only a kill counts as failure.
      */
@@ -260,34 +425,75 @@ class FfmpegScanner {
         if (!file_exists($videoPath) || !is_file($videoPath)) return [];
         if (!is_dir($destDir)) @mkdir($destDir, 0755, true);
 
-        $cmd = sprintf(
-            '%s -nostdin -y -v error -dump_attachment:t "" -i %s',
-            self::ffmpegBin(),
+        $probeCmd = sprintf(
+            '%s -v quiet -print_format json -show_streams -select_streams t %s',
+            self::ffprobeBin(),
             escapeshellarg($videoPath)
         );
+        $output = self::executeBoundedCommand($probeCmd, $timeoutSeconds, false); // stderr would corrupt the JSON
+        if ($output === null) return [];
+        $finished = true;   // probed fine; a file without attachments is a finished extraction
 
-        $cwd = getcwd();
-        @chdir($destDir);
-        $output = self::executeBoundedCommand($cmd, $timeoutSeconds);
-        if ($cwd) @chdir($cwd);
-        $finished = $output !== null;
+        $data = json_decode($output, true);
+        $streams = $data['streams'] ?? [];
+        if (!is_array($streams) || empty($streams)) return [];
+
+        $fontMimes = [
+            'font/ttf',
+            'font/otf',
+            'application/x-truetype-font',
+            'application/vnd.ms-opentype',
+            'application/font-sfnt',
+        ];
+        $fontExts = ['ttf', 'otf', 'woff', 'woff2'];
+
+        $absDestDir = realpath($destDir) ?: $destDir;
+        $dumpArgs = [];
+        $candidates = [];
+
+        foreach ($streams as $s) {
+            $streamIdx = $s['index'] ?? null;
+            if ($streamIdx === null) continue;
+
+            $tags = $s['tags'] ?? [];
+            $filename = (string)($tags['filename'] ?? ($tags['FILENAME'] ?? ''));
+            $mimetype = strtolower(trim((string)($tags['mimetype'] ?? ($tags['MIMETYPE'] ?? ''))));
+            $mimeBase = explode(';', $mimetype)[0];
+            $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+
+            $isFont = in_array($mimeBase, $fontMimes, true) || in_array($ext, $fontExts, true);
+            if (!$isFont) continue;
+
+            $safeName = preg_replace('/[^a-zA-Z0-9_\-\.]/', '', basename($filename));
+            if ($safeName === '' || str_replace('.', '', $safeName) === '') {
+                $safeName = "font_{$streamIdx}.ttf";
+            }
+
+            $destPath = rtrim($absDestDir, '/\\') . '/' . $safeName;
+            $dumpArgs[] = sprintf('-dump_attachment:%d %s', (int)$streamIdx, escapeshellarg($destPath));
+            $candidates[] = [
+                'name' => $safeName,
+                'path' => $destPath,
+            ];
+        }
+
+        if (empty($dumpArgs)) return [];
+
+        $cmd = sprintf(
+            '%s -nostdin -y -v error %s -i %s',
+            self::ffmpegBin(),
+            implode(' ', $dumpArgs),
+            escapeshellarg($videoPath)
+        );
+        $finished = self::executeBoundedCommand($cmd, $timeoutSeconds) !== null;
 
         $extracted = [];
-        if (is_dir($destDir)) {
-            $files = glob($destDir . '/*.{ttf,otf,woff,woff2,TTF,OTF}', GLOB_BRACE) ?: [];
-            foreach ($files as $f) {
-                $base = basename($f);
-                $clean = preg_replace('/[^a-zA-Z0-9_\-\.]/', '', $base);
-                if ($clean !== $base) {
-                    @rename($f, $destDir . '/' . $clean);
-                    $f = $destDir . '/' . $clean;
-                }
-                if (file_exists($f) && filesize($f) > 0) {
-                    $extracted[] = basename($f);
-                }
+        foreach ($candidates as $c) {
+            if (file_exists($c['path']) && filesize($c['path']) > 0) {
+                $extracted[] = $c['name'];
             }
         }
-        return $extracted;
+        return array_values(array_unique($extracted));
     }
 
     public static function extractThumbnail(string $videoPath, string $destThumbPath, float $seekSeconds = 120, int $timeoutSeconds = 15): bool {
@@ -327,6 +533,7 @@ class FfmpegScanner {
     private static array $binCache = [];
 
     public static function getFfmpegPath(): ?string {
+        if (!kuraMediaProcessingAllowed()) return null;
         if (defined('FFMPEG_PATH') && FFMPEG_PATH !== '') {
             return FFMPEG_PATH;
         }
@@ -346,6 +553,7 @@ class FfmpegScanner {
     }
 
     public static function getFfprobePath(): ?string {
+        if (!kuraMediaProcessingAllowed()) return null;
         if (defined('FFPROBE_PATH') && FFPROBE_PATH !== '') {
             return FFPROBE_PATH;
         }

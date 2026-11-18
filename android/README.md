@@ -151,6 +151,8 @@ Para firmar builds de producción sin comprometer credenciales en el repositorio
 
 La CI (`.github/workflows/ci.yml`, job `android-release`) hace lo mismo tras cada merge a `main` **cuando existen** los secretos `KURA_KEYSTORE_BASE64` (el `.jks` en base64), `KURA_KEYSTORE_PASSWORD`, `KURA_KEY_ALIAS` y `KURA_KEY_PASSWORD`; sin ellos el job se omite. El resultado queda como artefacto `kurastream-android-release`.
 
+La app de producción consulta el catálogo de actualizaciones al abrirse, al volver al primer plano y cada 15 minutos mientras está visible. Muestra el aviso fuera del reproductor. La publicación necesita el APK firmado con un `versionCode` superior y su `app-release.json` con variante `release`. El aviso permite descargar el APK y Android confirma la instalación.
+
 ### Migrar desde la versión de pruebas (debug)
 
 La variante debug se instala como `com.kurastream.app.debug`, la final como `com.kurastream.app`: son **dos aplicaciones distintas**. Quien tenga instalada la de pruebas debe desinstalarla antes de usar la versión final (la página de descarga lo avisa cuando el servidor sirve un APK debug).

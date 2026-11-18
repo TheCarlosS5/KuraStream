@@ -10,6 +10,7 @@ import com.kurastream.app.core.network.dto.AddCommentRequestDto
 import com.kurastream.app.core.network.dto.EpisodeDto
 import com.kurastream.app.core.network.dto.ShowDto
 import com.kurastream.app.core.network.dto.ToggleFavoriteRequestDto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.contentOrNull
@@ -31,6 +32,8 @@ class CatalogRepository(
             showDao.replaceShowsForProfile(serverId, username, profileId, entities)
             val filtered = if (isKidsMode) entities.filter { !it.isRestrictedKids } else entities
             Result.success(filtered.map { it.toModel() })
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -87,6 +90,8 @@ class CatalogRepository(
                     seasonInfo = seasonInfo
                 )
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -97,6 +102,8 @@ class CatalogRepository(
             val dto = apiService.getRandomShow().show
                 ?: return Result.failure(IllegalStateException("El catálogo está vacío"))
             Result.success(dto.toModel())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -106,6 +113,8 @@ class CatalogRepository(
         return try {
             val list = apiService.getFavorites().map { it.toModel() }
             Result.success(list)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -115,6 +124,8 @@ class CatalogRepository(
         return try {
             val res = apiService.toggleFavorite(ToggleFavoriteRequestDto(showId))
             Result.success(res.favorited)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -144,8 +155,43 @@ class CatalogRepository(
         return try {
             val dto = apiService.getEpisodeDetails(episodeId)
             Result.success(dto.toModel())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
+        }
+    }
+
+    /**
+     * A copy remux started at [startSeconds] begins at the keyframe before it. Returns that keyframe and the
+     * value to ask the server for so the stream lands there, or the requested position for exact seeks.
+     * Returns null if the server could not establish either timeline.
+     */
+    suspend fun remuxStart(
+        episodeId: String,
+        startSeconds: Float,
+        audioTrack: Int?,
+        ticket: String?
+    ): com.kurastream.app.core.player.RemuxStart? {
+        return try {
+            val info = apiService.getStreamAvailability(episodeId, startSeconds, audioTrack, ticket)
+            if (!info.success) return null
+            if (info.startExact) return com.kurastream.app.core.player.RemuxStart(startSeconds, startSeconds)
+            val keyframe = info.startKeyframe
+            val request = info.startRequest ?: 0f.takeIf { keyframe == 0f }
+            // Only trust a keyframe a sane distance before the target (the server looks 20 s back).
+            if (keyframe == null || request == null || !keyframe.isFinite() || !request.isFinite() ||
+                keyframe < 0f || request < 0f || keyframe > startSeconds + 0.01f ||
+                startSeconds - keyframe > 25f || kotlin.math.abs(request - keyframe) > 1f
+            ) {
+                null
+            } else {
+                com.kurastream.app.core.player.RemuxStart(offsetSeconds = keyframe, requestSeconds = request)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -153,6 +199,8 @@ class CatalogRepository(
         return try {
             val res = apiService.checkFavorite(showId)
             Result.success(res.favorited)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -181,6 +229,8 @@ class CatalogRepository(
                 }
             }
             Result.success(mapped)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -190,6 +240,8 @@ class CatalogRepository(
         return try {
             val res = apiService.getNotifications()
             Result.success(res)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }
@@ -199,6 +251,8 @@ class CatalogRepository(
         return try {
             apiService.markNotificationsSeen()
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e.toUserFacingError())
         }

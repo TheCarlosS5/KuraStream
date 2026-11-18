@@ -1,10 +1,11 @@
 /**
  * KuraStream v2.0 - Core Design System Tokens: Nocturnal Cinematic (Indigo & Mint)
  * Deep nocturnal dark canvas, refined indigo primary, mint/teal secondary, strict 4px grid.
+ * Supports Dark, Midnight (OLED), Light, and Auto themes, with 6 customizable accents.
  */
 
 :root {
-  /* Color Palette - Neutrals */
+  /* Color Palette - Neutrals (Default Dark Theme) */
   --bg-color: #080A10;
   --bg-secondary: #0C1018;
   --surface-color: #111824;
@@ -18,13 +19,18 @@
   --border-subtle: rgba(255, 255, 255, 0.06);
   --border-strong: #34465E;
 
-  /* Primary Brand (Nocturnal Cold Indigo) */
+  /* Header & Navigation */
+  --header-bg: rgba(8, 10, 16, 0.85);
+  --header-bg-scrolled: rgba(8, 10, 16, 0.97);
+
+  /* Primary Brand (Default Indigo) */
   --accent-color: #818CF8;
   --accent-hover: #9AA3FF;
   --accent-pressed: #6C76E8;
   --accent-soft: rgba(129, 140, 248, 0.14);
   --accent-glow: rgba(129, 140, 248, 0.22);
   --progress-color: var(--accent-color);
+  --text-on-accent: #080A10;
 
   /* Secondary Brand & Watch Party (Mint / Teal) */
   --accent-secondary: #5ED8C6;
@@ -51,6 +57,7 @@
   --text-muted: #7D899C;
   --text-disabled: #5F6B7D;
   --text-inverse: #080A10;
+  --color-scheme: dark;
 
   /* Typography Scales */
   --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -70,17 +77,19 @@
   --space-12: 48px;
   --space-16: 64px;
 
-  /* Strict Radii System */
-  --radius-control: 8px;
-  --radius-card: 12px;
-  --radius-panel: 14px;
-  --radius-modal: 16px;
-  --radius-pill: 999px;
-  --radius-xs: 4px;
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
+  /* Strict Radii System: tight corners read sharper than soft pills. Only things that are
+     round by nature (avatars, counters, switches, progress tracks) use --radius-round. */
+  --radius-control: 4px;
+  --radius-card: 6px;
+  --radius-panel: 8px;
+  --radius-modal: 8px;
+  --radius-pill: 4px; /* chips, tags and tabs; the name stays so existing rules keep working */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
   --radius-full: 999px;
+  --radius-round: 999px;
 
   /* Layout Constraints */
   --content-max-width: 1600px;
@@ -97,6 +106,7 @@
   --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
   --transition-normal: 250ms cubic-bezier(0.4, 0, 0.2, 1);
   --transition-smooth: 300ms cubic-bezier(0.4, 0, 0.2, 1);
+  --theme-transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
 
   /* Z-Index Hierarchy */
   --z-background: 0;
@@ -106,4 +116,343 @@
   --z-modal: 1000;
   --z-toast: 9999;
   --z-player-controls: 2000;
+}
+
+/* ==========================================================================
+   THEME DEFINITIONS
+   ========================================================================== */
+
+/* 1. Dark Theme (Explicit) */
+:root[data-theme="dark"] {
+  --bg-color: #080A10;
+  --bg-secondary: #0C1018;
+  --surface-color: #111824;
+  --surface-raised: #172131;
+  --surface-hover: #1D2A3C;
+  --surface-muted: #131C2A;
+  --surface-overlay: rgba(8, 10, 16, 0.85);
+  --header-bg: rgba(8, 10, 16, 0.85);
+  --header-bg-scrolled: rgba(8, 10, 16, 0.97);
+  --border-color: #263447;
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-strong: #34465E;
+  --text-main: #F5F7FB;
+  --text-secondary: #B8C1D1;
+  --text-muted: #7D899C;
+  --text-disabled: #5F6B7D;
+  --text-inverse: #080A10;
+  --color-scheme: dark;
+}
+
+/* 2. Midnight Theme (OLED Pure Black) */
+:root[data-theme="midnight"] {
+  --bg-color: #000000;
+  --bg-secondary: #05070B;
+  --surface-color: #0B0F17;
+  --surface-raised: #121824;
+  --surface-hover: #192233;
+  --surface-muted: #0E141F;
+  --surface-overlay: rgba(0, 0, 0, 0.88);
+  --header-bg: rgba(0, 0, 0, 0.88);
+  --header-bg-scrolled: rgba(0, 0, 0, 0.98);
+  --border-color: #1E2838;
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --border-strong: #2D3A50;
+  --text-main: #FFFFFF;
+  --text-secondary: #BCC5D4;
+  --text-muted: #788599;
+  --text-disabled: #536072;
+  --text-inverse: #000000;
+  --color-scheme: dark;
+  --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.6);
+  --shadow-md: 0 4px 16px 0 rgba(0, 0, 0, 0.75);
+  --shadow-lg: 0 12px 36px 0 rgba(0, 0, 0, 0.9);
+  --shadow-hover: 0 8px 28px rgba(0, 0, 0, 0.85);
+}
+
+/* 3. Light Theme (WCAG AA Compliant) */
+:root[data-theme="light"] {
+  --bg-color: #F8FAFC;
+  --bg-secondary: #EDF2F7;
+  --surface-color: #FFFFFF;
+  --surface-raised: #FFFFFF;
+  --surface-hover: #F1F5F9;
+  --surface-muted: #E2E8F0;
+  --surface-overlay: rgba(248, 250, 252, 0.90);
+  --header-bg: rgba(248, 250, 252, 0.90);
+  --header-bg-scrolled: rgba(248, 250, 252, 0.98);
+  --border-color: #CBD5E1;
+  --border-subtle: rgba(15, 23, 42, 0.06);
+  --border-strong: #94A3B8;
+  --text-main: #0F172A;
+  --text-secondary: #334155;
+  --text-muted: #64748B;
+  --text-disabled: #94A3B8;
+  --text-inverse: #FFFFFF;
+  --color-scheme: light;
+  --success-color: #0D9468;
+  --rating-color: #B45309;
+  --danger-color: #E11D48;
+  --info-color: #2563EB;
+  --warning-color: #B45309;
+  --shadow-sm: 0 1px 3px 0 rgba(15, 23, 42, 0.08);
+  --shadow-md: 0 4px 16px -2px rgba(15, 23, 42, 0.10);
+  --shadow-lg: 0 12px 32px -4px rgba(15, 23, 42, 0.14);
+  --shadow-hover: 0 8px 24px -2px rgba(15, 23, 42, 0.12);
+}
+
+/* 4. Auto Theme (System preference match) */
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"],
+  :root:not([data-theme]) {
+    --bg-color: #F8FAFC;
+    --bg-secondary: #EDF2F7;
+    --surface-color: #FFFFFF;
+    --surface-raised: #FFFFFF;
+    --surface-hover: #F1F5F9;
+    --surface-muted: #E2E8F0;
+    --surface-overlay: rgba(248, 250, 252, 0.90);
+    --header-bg: rgba(248, 250, 252, 0.90);
+    --header-bg-scrolled: rgba(248, 250, 252, 0.98);
+    --border-color: #CBD5E1;
+    --border-subtle: rgba(15, 23, 42, 0.06);
+    --border-strong: #94A3B8;
+    --text-main: #0F172A;
+    --text-secondary: #334155;
+    --text-muted: #64748B;
+    --text-disabled: #94A3B8;
+    --text-inverse: #FFFFFF;
+    --color-scheme: light;
+    --success-color: #0D9468;
+    --rating-color: #B45309;
+    --danger-color: #E11D48;
+    --info-color: #2563EB;
+    --warning-color: #B45309;
+    --shadow-sm: 0 1px 3px 0 rgba(15, 23, 42, 0.08);
+    --shadow-md: 0 4px 16px -2px rgba(15, 23, 42, 0.10);
+    --shadow-lg: 0 12px 32px -4px rgba(15, 23, 42, 0.14);
+    --shadow-hover: 0 8px 24px -2px rgba(15, 23, 42, 0.12);
+  }
+}
+
+/* ==========================================================================
+   ACCENT PALETTES (6 Curated Colors)
+   ========================================================================== */
+
+/* Accent 1: Indigo (Default Brand) */
+:root,
+:root[data-accent="indigo"] {
+  --accent-color: #818CF8;
+  --accent-hover: #9AA3FF;
+  --accent-pressed: #6C76E8;
+  --accent-soft: rgba(129, 140, 248, 0.14);
+  --accent-glow: rgba(129, 140, 248, 0.22);
+  --shadow-accent: 0 0 24px rgba(129, 140, 248, 0.18);
+  --text-on-accent: #080A10;
+}
+:root[data-theme="light"][data-accent="indigo"],
+:root[data-theme="light"]:not([data-accent]) {
+  --accent-color: #4F46E5;
+  --accent-hover: #4338CA;
+  --accent-pressed: #3730A3;
+  --accent-soft: rgba(79, 70, 229, 0.10);
+  --accent-glow: rgba(79, 70, 229, 0.20);
+  --shadow-accent: 0 0 24px rgba(79, 70, 229, 0.16);
+  --text-on-accent: #FFFFFF;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"][data-accent="indigo"],
+  :root[data-theme="auto"]:not([data-accent]),
+  :root:not([data-theme])[data-accent="indigo"],
+  :root:not([data-theme]):not([data-accent]) {
+    --accent-color: #4F46E5;
+    --accent-hover: #4338CA;
+    --accent-pressed: #3730A3;
+    --accent-soft: rgba(79, 70, 229, 0.10);
+    --accent-glow: rgba(79, 70, 229, 0.20);
+    --shadow-accent: 0 0 24px rgba(79, 70, 229, 0.16);
+    --text-on-accent: #FFFFFF;
+  }
+}
+
+/* Accent 2: Teal / Mint */
+:root[data-accent="teal"] {
+  --accent-color: #2DD4BF;
+  --accent-hover: #5EEAD4;
+  --accent-pressed: #14B8A6;
+  --accent-soft: rgba(45, 212, 191, 0.14);
+  --accent-glow: rgba(45, 212, 191, 0.25);
+  --shadow-accent: 0 0 24px rgba(45, 212, 191, 0.20);
+  --text-on-accent: #080A10;
+}
+:root[data-theme="light"][data-accent="teal"] {
+  --accent-color: #0D9488;
+  --accent-hover: #0F766E;
+  --accent-pressed: #115E59;
+  --accent-soft: rgba(13, 148, 136, 0.10);
+  --accent-glow: rgba(13, 148, 136, 0.20);
+  --shadow-accent: 0 0 24px rgba(13, 148, 136, 0.16);
+  --text-on-accent: #FFFFFF;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"][data-accent="teal"],
+  :root:not([data-theme])[data-accent="teal"] {
+    --accent-color: #0D9488;
+    --accent-hover: #0F766E;
+    --accent-pressed: #115E59;
+    --accent-soft: rgba(13, 148, 136, 0.10);
+    --accent-glow: rgba(13, 148, 136, 0.20);
+    --shadow-accent: 0 0 24px rgba(13, 148, 136, 0.16);
+    --text-on-accent: #FFFFFF;
+  }
+}
+
+/* Accent 3: Purple / Amethyst */
+:root[data-accent="purple"] {
+  --accent-color: #A78BFA;
+  --accent-hover: #C4B5FD;
+  --accent-pressed: #8B5CF6;
+  --accent-soft: rgba(167, 139, 250, 0.14);
+  --accent-glow: rgba(167, 139, 250, 0.24);
+  --shadow-accent: 0 0 24px rgba(167, 139, 250, 0.18);
+  --text-on-accent: #080A10;
+}
+:root[data-theme="light"][data-accent="purple"] {
+  --accent-color: #7C3AED;
+  --accent-hover: #6D28D9;
+  --accent-pressed: #5B21B6;
+  --accent-soft: rgba(124, 58, 237, 0.10);
+  --accent-glow: rgba(124, 58, 237, 0.20);
+  --shadow-accent: 0 0 24px rgba(124, 58, 237, 0.16);
+  --text-on-accent: #FFFFFF;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"][data-accent="purple"],
+  :root:not([data-theme])[data-accent="purple"] {
+    --accent-color: #7C3AED;
+    --accent-hover: #6D28D9;
+    --accent-pressed: #5B21B6;
+    --accent-soft: rgba(124, 58, 237, 0.10);
+    --accent-glow: rgba(124, 58, 237, 0.20);
+    --shadow-accent: 0 0 24px rgba(124, 58, 237, 0.16);
+    --text-on-accent: #FFFFFF;
+  }
+}
+
+/* Accent 4: Rose / Sakura */
+:root[data-accent="rose"] {
+  --accent-color: #FB7185;
+  --accent-hover: #FDA4AF;
+  --accent-pressed: #F43F5E;
+  --accent-soft: rgba(251, 113, 133, 0.14);
+  --accent-glow: rgba(251, 113, 133, 0.24);
+  --shadow-accent: 0 0 24px rgba(251, 113, 133, 0.18);
+  --text-on-accent: #080A10;
+}
+:root[data-theme="light"][data-accent="rose"] {
+  --accent-color: #E11D48;
+  --accent-hover: #BE123C;
+  --accent-pressed: #9F1239;
+  --accent-soft: rgba(225, 29, 72, 0.10);
+  --accent-glow: rgba(225, 29, 72, 0.20);
+  --shadow-accent: 0 0 24px rgba(225, 29, 72, 0.16);
+  --text-on-accent: #FFFFFF;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"][data-accent="rose"],
+  :root:not([data-theme])[data-accent="rose"] {
+    --accent-color: #E11D48;
+    --accent-hover: #BE123C;
+    --accent-pressed: #9F1239;
+    --accent-soft: rgba(225, 29, 72, 0.10);
+    --accent-glow: rgba(225, 29, 72, 0.20);
+    --shadow-accent: 0 0 24px rgba(225, 29, 72, 0.16);
+    --text-on-accent: #FFFFFF;
+  }
+}
+
+/* Accent 5: Amber / Sunset */
+:root[data-accent="amber"] {
+  --accent-color: #FBBF24;
+  --accent-hover: #FCD34D;
+  --accent-pressed: #F59E0B;
+  --accent-soft: rgba(251, 191, 36, 0.14);
+  --accent-glow: rgba(251, 191, 36, 0.24);
+  --shadow-accent: 0 0 24px rgba(251, 191, 36, 0.18);
+  --text-on-accent: #080A10;
+}
+:root[data-theme="light"][data-accent="amber"] {
+  --accent-color: #B45309;
+  --accent-hover: #92400E;
+  --accent-pressed: #78350F;
+  --accent-soft: rgba(180, 83, 9, 0.10);
+  --accent-glow: rgba(180, 83, 9, 0.20);
+  --shadow-accent: 0 0 24px rgba(180, 83, 9, 0.16);
+  --text-on-accent: #FFFFFF;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"][data-accent="amber"],
+  :root:not([data-theme])[data-accent="amber"] {
+    --accent-color: #B45309;
+    --accent-hover: #92400E;
+    --accent-pressed: #78350F;
+    --accent-soft: rgba(180, 83, 9, 0.10);
+    --accent-glow: rgba(180, 83, 9, 0.20);
+    --shadow-accent: 0 0 24px rgba(180, 83, 9, 0.16);
+    --text-on-accent: #FFFFFF;
+  }
+}
+
+/* Accent 6: Emerald / Jade */
+:root[data-accent="emerald"] {
+  --accent-color: #34D399;
+  --accent-hover: #6EE7B7;
+  --accent-pressed: #10B981;
+  --accent-soft: rgba(52, 211, 153, 0.14);
+  --accent-glow: rgba(52, 211, 153, 0.24);
+  --shadow-accent: 0 0 24px rgba(52, 211, 153, 0.18);
+  --text-on-accent: #080A10;
+}
+:root[data-theme="light"][data-accent="emerald"] {
+  --accent-color: #047857;
+  --accent-hover: #065F46;
+  --accent-pressed: #064E3B;
+  --accent-soft: rgba(4, 120, 87, 0.10);
+  --accent-glow: rgba(4, 120, 87, 0.20);
+  --shadow-accent: 0 0 24px rgba(4, 120, 87, 0.16);
+  --text-on-accent: #FFFFFF;
+}
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"][data-accent="emerald"],
+  :root:not([data-theme])[data-accent="emerald"] {
+    --accent-color: #047857;
+    --accent-hover: #065F46;
+    --accent-pressed: #064E3B;
+    --accent-soft: rgba(4, 120, 87, 0.10);
+    --accent-glow: rgba(4, 120, 87, 0.20);
+    --shadow-accent: 0 0 24px rgba(4, 120, 87, 0.16);
+    --text-on-accent: #FFFFFF;
+  }
+}
+
+/* ==========================================================================
+   VIDEO PLAYER CINEMA SCOPING (Always Nocturnal Dark)
+   ========================================================================== */
+#player-view {
+  color-scheme: dark !important;
+  --bg-color: #080A10 !important;
+  --bg-secondary: #0C1018 !important;
+  --surface-color: #111824 !important;
+  --surface-raised: #172131 !important;
+  --surface-hover: #1D2A3C !important;
+  --surface-muted: #131C2A !important;
+  --surface-overlay: rgba(8, 10, 16, 0.85) !important;
+  --border-color: #263447 !important;
+  --border-subtle: rgba(255, 255, 255, 0.06) !important;
+  --border-strong: #34465E !important;
+  --text-main: #F5F7FB !important;
+  --text-secondary: #B8C1D1 !important;
+  --text-muted: #7D899C !important;
+  --text-disabled: #5F6B7D !important;
+  --text-inverse: #080A10 !important;
 }

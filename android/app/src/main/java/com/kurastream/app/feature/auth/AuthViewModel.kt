@@ -3,11 +3,16 @@ package com.kurastream.app.feature.auth
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.kurastream.app.core.model.User
+import com.kurastream.app.core.network.KuraApiService
+import com.kurastream.app.core.network.ServerUrlResolver
+import com.kurastream.app.core.preferences.KuraPreferencesDataSource
 import com.kurastream.app.core.repository.AuthRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -16,16 +21,44 @@ data class AuthUiState(
     val usernameInput: String = "",
     val passwordInput: String = "",
     val isLoading: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    // Poster URLs of the server's library for the film-reel header; empty shows plain frames.
+    val showcasePosters: List<String> = emptyList()
 )
+
+// Same rule as the server (AuthController::register): 3-32 letters, digits, dot, dash, underscore.
+private val USERNAME_PATTERN = Regex("^[A-Za-z0-9_.-]{3,32}$")
 
 @HiltViewModel
 class AuthViewModel @Inject constructor(
-    private val authRepository: AuthRepository
+    private val authRepository: AuthRepository,
+    private val apiService: KuraApiService,
+    private val preferencesDataSource: KuraPreferencesDataSource
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AuthUiState())
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
+
+    init {
+        loadShowcase()
+    }
+
+    private fun loadShowcase() {
+        viewModelScope.launch {
+            val posters = try {
+                val baseUrl = preferencesDataSource.preferencesFlow.first().activeServerUrl.orEmpty()
+                apiService.getShows()
+                    .map { ServerUrlResolver.buildMediaUrl(baseUrl, it.posterPath.orEmpty()) }
+                    .filter { it.isNotBlank() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A server that hides its catalogue before sign-in just gets plain frames.
+                emptyList()
+            }
+            _uiState.update { it.copy(showcasePosters = posters) }
+        }
+    }
 
     fun onUsernameChanged(newUsername: String) {
         _uiState.update { it.copy(usernameInput = newUsername, errorMessage = null) }
@@ -62,8 +95,10 @@ class AuthViewModel @Inject constructor(
             return
         }
 
-        if (state.usernameInput.length < 3 || state.usernameInput.length > 64) {
-            _uiState.update { it.copy(errorMessage = "El usuario debe tener entre 3 y 64 caracteres") }
+        if (!USERNAME_PATTERN.matches(state.usernameInput.trim())) {
+            _uiState.update {
+                it.copy(errorMessage = "El usuario debe tener entre 3 y 32 caracteres: letras, números, punto, guion o guion bajo")
+            }
             return
         }
 

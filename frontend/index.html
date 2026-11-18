@@ -24,7 +24,7 @@
   <link rel="preload" href="/css/player.css" as="style">
   <link rel="preload" href="/css/admin.css" as="style">
   <link rel="preload" href="/css/responsive.css" as="style">
-  <link rel="stylesheet" href="style.css?v=2026.10.05-security">
+  <link rel="stylesheet" href="style.css?v=2026.11.17-station-playback">
 </head>
 <body>
   <!-- Offline Status Banner -->
@@ -59,9 +59,6 @@
       <a href="#" class="nav-link nav-link-party" id="nav-party"><i data-lucide="users"></i> Watch Party</a>
     </nav>
     <div class="header-right">
-      <button id="pwa-install-btn" class="btn btn-primary" style="display: none;">
-        <i data-lucide="download"></i> Instalar App
-      </button>
       <button type="button" class="nav-icon-btn mobile-search-toggle" id="btn-mobile-search" title="Buscar" aria-label="Buscar" aria-controls="search-input" aria-expanded="false"><i data-lucide="search"></i></button>
       <div class="header-search">
         <input type="search" id="search-input" placeholder="Buscar series, películas...">
@@ -93,6 +90,7 @@
             <a href="#" id="btn-switch-profile" class="user-dropdown-item"><i data-lucide="users"></i> Administrar Perfiles</a>
             <a href="#/stats" class="user-dropdown-item" id="btn-user-stats"><i data-lucide="bar-chart-2"></i> Mis Estadísticas</a>
             <a href="#/settings" class="user-dropdown-item" id="nav-settings"><i data-lucide="settings"></i> Ajustes</a>
+            <a href="#" class="user-dropdown-item" id="pwa-install-btn" hidden><i data-lucide="download"></i> Instalar en este equipo</a>
             <a href="#/app" class="user-dropdown-item" id="nav-app-download"><i data-lucide="smartphone"></i> App para Android</a>
             <a href="#" id="btn-admin-direct" class="user-dropdown-item" style="display: none;"><i data-lucide="shield-check"></i> Panel Admin</a>
             <hr class="dropdown-divider">
@@ -140,23 +138,44 @@
       <!-- Same gutter/max-width as every other view (was flush against the window edge) -->
       <div class="catalog-container">
       <!-- Catalog Control & Filter Toolbar -->
-      <div class="catalog-toolbar">
+      <div class="catalog-toolbar" role="region" aria-label="Filtros del catálogo">
         <div class="catalog-toolbar-inner">
-          <span class="catalog-toolbar-label">
-            <i data-lucide="sliders-horizontal"></i> Filtrar:
-          </span>
-          <div class="filter-chip-group">
-            <button type="button" class="filter-chip active" data-status="">Todos</button>
-            <button type="button" class="filter-chip" data-status="airing">En Emisión</button>
-            <button type="button" class="filter-chip" data-status="completed">Finalizados</button>
+          <div class="catalog-toolbar-group catalog-status-group" role="group" aria-label="Filtrar por estado">
+            <span class="catalog-toolbar-label">
+              <i data-lucide="sliders-horizontal"></i> Estado:
+            </span>
+            <div class="filter-chip-group">
+              <button type="button" class="filter-chip active" data-status="">Todos</button>
+              <button type="button" class="filter-chip" data-status="airing">En Emisión</button>
+              <button type="button" class="filter-chip" data-status="completed">Finalizados</button>
+              <button type="button" class="filter-chip" id="filter-unstarted" data-filter="unstarted">Sin empezar</button>
+            </div>
           </div>
-          <div class="filter-sort-group">
-            <button type="button" class="sort-chip active" data-sort="popular">Más Populares</button>
-            <button type="button" class="sort-chip" data-sort="rating">Mejor Valorados</button>
-            <button type="button" class="sort-chip" data-sort="recent">Recientes</button>
-          </div>
-          <div class="genre-pill-rail">
-            <button type="button" class="genre-pill active" data-genre="all">Todos</button>
+
+          <div class="catalog-toolbar-divider" aria-hidden="true"></div>
+
+          <div class="catalog-toolbar-group catalog-dropdowns-group">
+            <div class="catalog-select-wrapper">
+              <label for="catalog-sort-select" class="catalog-select-label">
+                <i data-lucide="arrow-down-up"></i>
+                <span class="sr-only">Ordenar</span>
+              </label>
+              <select id="catalog-sort-select" class="catalog-select" aria-label="Ordenar catálogo">
+                <option value="popular">Más Populares</option>
+                <option value="rating">Mejor Valorados</option>
+                <option value="recent">Recientes</option>
+              </select>
+            </div>
+
+            <div class="catalog-select-wrapper">
+              <label for="catalog-genre-select" class="catalog-select-label">
+                <i data-lucide="tag"></i>
+                <span class="sr-only">Género</span>
+              </label>
+              <select id="catalog-genre-select" class="catalog-select" aria-label="Filtrar por género">
+                <option value="all">Todos los géneros</option>
+              </select>
+            </div>
           </div>
         </div>
       </div>
@@ -361,6 +380,10 @@
               <span class="badge badge-status-airing" id="detail-status-badge">--</span>
             </div>
           </div>
+          <button id="detail-play-btn" class="btn btn-primary detail-btn-play" type="button" style="display: none;">
+            <i data-lucide="play" class="btn-play-icon"></i> <span id="detail-play-text">Reproducir</span>
+            <span id="detail-play-progress" class="detail-play-progress" hidden><span id="detail-play-progress-fill"></span></span>
+          </button>
           <button id="detail-favorite-btn" class="btn btn-secondary detail-btn-action">
             <i data-lucide="heart" id="detail-favorite-icon"></i> <span id="detail-favorite-text">Añadir a mi Lista</span>
           </button>
@@ -381,6 +404,9 @@
           </select>
                     <button id="detail-trailer-btn" class="btn btn-secondary detail-btn-trailer" style="display: none;">
             <i data-lucide="play-circle"></i> <span>Ver Tráiler</span>
+          </button>
+          <button id="detail-party-btn" class="btn btn-secondary detail-btn-action" type="button" title="Crear Watch Party con este anime">
+            <i data-lucide="users"></i> <span>Ver en Watch Party</span>
           </button>
         </aside>
 
@@ -407,12 +433,41 @@
             <div class="season-strip" id="season-strip" hidden></div>
             <div class="episodes-header">
               <h2 class="section-title">Capítulos</h2>
-              <div class="season-tabs" id="season-tabs">
+              <div class="season-select-wrapper" id="season-select-wrapper" hidden>
+                <select class="season-select" id="season-select" aria-label="Seleccionar temporada"></select>
+                <i data-lucide="chevron-down" class="season-select-icon"></i>
+              </div>
+              <div class="season-tabs" id="season-tabs" hidden>
                 <!-- Season buttons injected here -->
               </div>
             </div>
             <div class="episodes-list" id="episodes-list">
               <!-- Episode list items injected here -->
+            </div>
+          </div>
+
+          <!-- Voice cast (main roles first) and staff, above the comments -->
+          <div class="cast-section detail-section-divider">
+            <h2 class="section-title">Reparto de voces</h2>
+            <div class="cast-row" id="detail-cast">
+              <!-- Cast profiles injected here -->
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm cast-toggle" id="detail-cast-toggle" hidden></button>
+
+            <!-- Studio, Director, Writer Row -->
+            <div class="production-credits-grid">
+              <div class="sidebar-info-block">
+                <h3 class="credit-label">Estudio</h3>
+                <p id="detail-studio" class="credit-value">--</p>
+              </div>
+              <div class="sidebar-info-block">
+                <h3 class="credit-label">Director</h3>
+                <p id="detail-director" class="credit-value">--</p>
+              </div>
+              <div class="sidebar-info-block">
+                <h3 class="credit-label">Guionista</h3>
+                <p id="detail-writer" class="credit-value">--</p>
+              </div>
             </div>
           </div>
 
@@ -437,30 +492,6 @@
             <!-- Comments List -->
             <div id="comments-list" class="comments-list">
               <!-- Comments injected dynamically -->
-            </div>
-          </div>
-
-          <!-- Bottom Section: Voice Cast Members & Staff Info -->
-          <div class="cast-section detail-section-divider">
-            <h3 class="section-subtitle">Reparto de Voces</h3>
-            <div class="cast-row" id="detail-cast">
-              <!-- Cast profiles injected here -->
-            </div>
-
-            <!-- Studio, Director, Writer Row -->
-            <div class="production-credits-grid">
-              <div class="sidebar-info-block">
-                <h3 class="credit-label">Estudio</h3>
-                <p id="detail-studio" class="credit-value">--</p>
-              </div>
-              <div class="sidebar-info-block">
-                <h3 class="credit-label">Director</h3>
-                <p id="detail-director" class="credit-value">--</p>
-              </div>
-              <div class="sidebar-info-block">
-                <h3 class="credit-label">Guionista</h3>
-                <p id="detail-writer" class="credit-value">--</p>
-              </div>
             </div>
           </div>
         </div>
@@ -597,6 +628,7 @@
         </aside>
 
         <button type="button" class="skip-intro-btn" id="skip-intro-btn" hidden><i data-lucide="skip-forward"></i> <span id="skip-intro-label">Omitir intro</span></button>
+        <button type="button" class="skip-intro-btn" id="skip-undo-btn" hidden><i data-lucide="rotate-ccw"></i> <span>Volver</span></button>
 
         <!-- Up next: appears with the credits (or the last 20 s) -->
         <div class="up-next-card" id="up-next-card" hidden>
@@ -609,6 +641,7 @@
             <strong class="up-next-title" id="up-next-title"></strong>
             <span class="up-next-meta" id="up-next-meta"></span>
             <div class="up-next-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="up-next-reveal" style="display: none;"><i data-lucide="eye"></i> Mostrar detalles</button>
               <button type="button" class="btn btn-primary btn-sm" id="up-next-play"><i data-lucide="play"></i> Ver ahora</button>
               <button type="button" class="btn btn-secondary btn-sm" id="up-next-dismiss">Ver créditos</button>
             </div>
@@ -828,6 +861,37 @@
               </div>
             </div>
 
+            <!-- Who is watching, recent activity and disk use per show (admin_activity.js) -->
+            <div class="admin-card" id="admin-activity-card">
+              <div class="admin-panel-header">
+                <div class="admin-header-title-group">
+                  <i data-lucide="users" class="admin-header-icon"></i>
+                  <h3 class="admin-card-title">Actividad</h3>
+                </div>
+                <span class="badge" id="activity-now-badge">--</span>
+              </div>
+              <div class="admin-activity-grid">
+                <div>
+                  <h4 class="admin-activity-heading">Viendo ahora</h4>
+                  <ul class="admin-simple-list" id="activity-now-list" aria-live="polite"></ul>
+                </div>
+                <div>
+                  <h4 class="admin-activity-heading">Lo último que se vio</h4>
+                  <ul class="admin-simple-list" id="activity-recent-list"></ul>
+                </div>
+              </div>
+
+              <div class="admin-panel-header admin-subpanel-header">
+                <div class="admin-header-title-group">
+                  <i data-lucide="pie-chart" class="admin-header-icon"></i>
+                  <h3 class="admin-card-title">Qué ocupa el disco</h3>
+                </div>
+              </div>
+              <p class="admin-activity-capacity" id="activity-capacity">--</p>
+              <ul class="admin-size-list" id="activity-biggest-list"></ul>
+              <small class="admin-activity-tip">Los animes que nadie ha visto en 60 días salen marcados: son los primeros candidatos para pasar al disco externo o borrar.</small>
+            </div>
+
             <!-- Live system health, database backups and background jobs -->
             <div class="admin-card" id="admin-system-card">
               <div class="admin-panel-header">
@@ -977,18 +1041,6 @@
                   <div class="admin-storage-metric-label">Subtitles cache writable</div>
                   <div id="diag-subs-cache" class="admin-storage-metric-value">--</div>
                 </div>
-              </div>
-            </div>
-
-            <!-- Active Streams Section -->
-            <div class="admin-card">
-              <div class="admin-section-header-row">
-                <span class="live-indicator"></span>
-                <h3 class="admin-card-title">Transmisiones Activas en la Red Local</h3>
-              </div>
-              <div id="active-streams-list">
-                <!-- Injected dynamically -->
-                <p class="admin-empty-text">No hay transmisiones de vídeo activas en este momento.</p>
               </div>
             </div>
 
@@ -1271,37 +1323,175 @@
     <!-- SETTINGS VIEW -->
     <section id="settings-view" class="app-view">
       <div class="settings-container">
-        <h2 class="settings-title"><i data-lucide="settings"></i> Ajustes de Reproducción</h2>
-        <p class="settings-description">Configura las opciones de sonido, ecualización y comportamiento automático de reproducción.</p>
-        
-        <div class="settings-card">
-          <div class="settings-group">
-            <label for="pref-audio-boost"><i data-lucide="volume-1" class="icon-accent"></i> Realce de Audio por Defecto (Audio Boost)</label>
-            <select id="pref-audio-boost" class="settings-select">
-              <option value="100" selected>100% (Estándar)</option>
-              <option value="125">125%</option>
-              <option value="150">150%</option>
-              <option value="175">175%</option>
-              <option value="200">200% (Máximo)</option>
-            </select>
-            <small class="settings-tip">Nivel de amplificación de volumen dinámico inicial aplicado por el ecualizador.</small>
+        <h2 class="settings-title"><i data-lucide="settings"></i> Ajustes</h2>
+        <p class="settings-description">Los cambios se guardan solos. Lo marcado como <span class="settings-scope">este dispositivo</span> no se comparte con tus otros equipos.</p>
+
+        <div class="settings-profile-row">
+          <span class="settings-profile-avatar" id="settings-profile-avatar" aria-hidden="true">?</span>
+          <span class="settings-profile-text"><small>Perfil activo</small><strong id="settings-profile-name">—</strong></span>
+          <a href="#/profiles" class="btn btn-secondary settings-profile-switch"><i data-lucide="users"></i> Cambiar perfil</a>
+        </div>
+
+        <nav class="settings-nav" aria-label="Secciones de ajustes">
+          <button type="button" class="settings-nav-btn" data-settings-target="settings-sec-playback"><i data-lucide="play-circle"></i> Reproducción</button>
+          <button type="button" class="settings-nav-btn" data-settings-target="settings-sec-language"><i data-lucide="languages"></i> Idioma</button>
+          <button type="button" class="settings-nav-btn" data-settings-target="settings-sec-sound"><i data-lucide="volume-2"></i> Sonido</button>
+          <button type="button" class="settings-nav-btn" data-settings-target="settings-sec-device"><i data-lucide="monitor"></i> Este dispositivo</button>
+          <button type="button" class="settings-nav-btn" data-settings-target="settings-sec-account"><i data-lucide="user"></i> Cuenta</button>
+        </nav>
+
+        <section class="settings-card" id="settings-sec-playback" aria-labelledby="settings-sec-playback-title">
+          <h3 class="settings-section-title" id="settings-sec-playback-title"><i data-lucide="play-circle"></i> Reproducción</h3>
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="autoPlayNextToggle" class="setting-label">Reproducir el siguiente episodio</label>
+              <p class="setting-desc">Al terminar un capítulo empieza una cuenta atrás de 10 s y pasa al siguiente.</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="autoPlayNextToggle" checked>
+              <span class="slider round"></span>
+            </label>
           </div>
 
-          <div class="settings-group mt-25">
-            <label for="pref-audio-preset"><i data-lucide="sliders" class="icon-accent"></i> Preset de Ecualizador</label>
-            <select id="pref-audio-preset" class="settings-select">
-              <option value="flat" selected>Plano (Sin ecualización)</option>
-              <option value="vocal_clarity">Voces (Claridad de diálogo)</option>
-              <option value="night_mode">Nocturno (Rango dinámico reducido)</option>
-              <option value="bass_boost">Bass Boost (Graves reforzados)</option>
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="autoSkipIntroToggle" class="setting-label">Saltar intro y créditos solo</label>
+              <p class="setting-desc">Si el episodio tiene la intro o el ending detectados, se saltan sin pulsar nada. Siempre puedes deshacerlo con «Volver».</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="autoSkipIntroToggle">
+              <span class="slider round"></span>
+            </label>
+          </div>
+
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="spoilerFreeToggle" class="setting-label">Modo sin spoilers <span class="settings-scope">este dispositivo</span></label>
+              <p class="setting-desc">Oculta títulos, sinopsis y miniaturas de los episodios que aún no has visto.</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="spoilerFreeToggle">
+              <span class="slider round"></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="settings-card" id="settings-sec-language" aria-labelledby="settings-sec-language-title">
+          <h3 class="settings-section-title" id="settings-sec-language-title"><i data-lucide="languages"></i> Idioma</h3>
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="pref-audio-lang" class="setting-label">Audio preferido</label>
+              <p class="setting-desc">Se elige solo al abrir un episodio que lo tenga; si no existe, suena el audio principal del archivo.</p>
+            </div>
+            <select id="pref-audio-lang" class="settings-select settings-select-compact">
+              <option value="default">El del archivo</option>
+              <option value="jpn">Japonés</option>
+              <option value="es-la">Español (Latino)</option>
+              <option value="es">Español (España)</option>
+              <option value="spa">Español (cualquiera)</option>
+              <option value="eng">Inglés</option>
             </select>
-            <small class="settings-tip">Perfil acústico por defecto para compensar pistas de bajo nivel o diálogos suaves.</small>
+          </div>
+
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="pref-sub-lang" class="setting-label">Subtítulos preferidos</label>
+              <p class="setting-desc">Con audio en otro idioma se activan en este. Con audio en tu idioma solo aparecen los carteles (forzados).</p>
+            </div>
+            <select id="pref-sub-lang" class="settings-select settings-select-compact">
+              <option value="default">Español (automático)</option>
+              <option value="es-la">Español (Latino)</option>
+              <option value="es">Español (España)</option>
+              <option value="spa">Español (cualquiera)</option>
+              <option value="eng">Inglés</option>
+              <option value="off">Desactivados</option>
+            </select>
+          </div>
+          <p class="settings-tip">En el reproductor puedes cambiar la pista cuando quieras; esa elección también se recuerda.</p>
+        </section>
+
+        <section class="settings-card" id="settings-sec-sound" aria-labelledby="settings-sec-sound-title">
+          <h3 class="settings-section-title" id="settings-sec-sound-title"><i data-lucide="volume-2"></i> Sonido</h3>
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="pref-audio-boost" class="setting-label">Volumen extra al empezar</label>
+              <p class="setting-desc">Sube el volumen por encima del 100 % en episodios con audio bajo. Usa algo más de procesador, así que déjalo en 100 % si no lo necesitas.</p>
+            </div>
+            <select id="pref-audio-boost" class="settings-select settings-select-compact">
+              <option value="100" selected>100 % (normal)</option>
+              <option value="125">125 %</option>
+              <option value="150">150 %</option>
+              <option value="175">175 %</option>
+              <option value="200">200 % (máximo)</option>
+            </select>
+          </div>
+
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="pref-audio-preset" class="setting-label">Ecualizador</label>
+              <p class="setting-desc">«Voces» aclara los diálogos; «Nocturno» iguala explosiones y susurros para ver sin despertar a nadie.</p>
+            </div>
+            <select id="pref-audio-preset" class="settings-select settings-select-compact">
+              <option value="flat" selected>Plano</option>
+              <option value="vocal_clarity">Voces</option>
+              <option value="night_mode">Nocturno</option>
+              <option value="bass_boost">Más graves</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="settings-card" id="settings-sec-device" aria-labelledby="settings-sec-device-title">
+          <h3 class="settings-section-title" id="settings-sec-device-title"><i data-lucide="monitor"></i> Este dispositivo</h3>
+          <div class="setting-item">
+            <div class="setting-info">
+              <label for="themeSelect" class="setting-label">Tema visual</label>
+              <p class="setting-desc">Elige la apariencia de la aplicación en este navegador o deja que siga el modo de tu sistema.</p>
+            </div>
+            <select id="themeSelect" class="settings-select settings-select-compact">
+              <option value="auto">Automático (sistema)</option>
+              <option value="dark">Oscuro (nocturno)</option>
+              <option value="midnight">Medianoche (negro OLED)</option>
+              <option value="light">Claro</option>
+            </select>
+          </div>
+
+          <div class="setting-item setting-item-column">
+            <div class="setting-info">
+              <span class="setting-label">Color de acento</span>
+              <p class="setting-desc">Personaliza los botones, barras de progreso y detalles destacados.</p>
+            </div>
+            <div class="accent-picker" id="accentPicker" role="radiogroup" aria-label="Color de acento">
+              <button type="button" class="accent-swatch active" data-accent="indigo" aria-label="Índigo" role="radio" aria-checked="true">
+                <span class="accent-swatch-dot"></span>
+                <span>Índigo</span>
+              </button>
+              <button type="button" class="accent-swatch" data-accent="teal" aria-label="Cian" role="radio" aria-checked="false">
+                <span class="accent-swatch-dot"></span>
+                <span>Cian</span>
+              </button>
+              <button type="button" class="accent-swatch" data-accent="purple" aria-label="Violeta" role="radio" aria-checked="false">
+                <span class="accent-swatch-dot"></span>
+                <span>Violeta</span>
+              </button>
+              <button type="button" class="accent-swatch" data-accent="rose" aria-label="Rosa" role="radio" aria-checked="false">
+                <span class="accent-swatch-dot"></span>
+                <span>Rosa</span>
+              </button>
+              <button type="button" class="accent-swatch" data-accent="amber" aria-label="Ámbar" role="radio" aria-checked="false">
+                <span class="accent-swatch-dot"></span>
+                <span>Ámbar</span>
+              </button>
+              <button type="button" class="accent-swatch" data-accent="emerald" aria-label="Esmeralda" role="radio" aria-checked="false">
+                <span class="accent-swatch-dot"></span>
+                <span>Esmeralda</span>
+              </button>
+            </div>
           </div>
 
           <div class="setting-item">
             <div class="setting-info">
               <label for="perfModeSelect" class="setting-label">Rendimiento visual</label>
-              <p class="setting-desc">El modo ligero sustituye las transparencias con desenfoque por superficies sólidas y quita animaciones decorativas. Recomendado en equipos antiguos.</p>
+              <p class="setting-desc">«Ligero» quita transparencias y animaciones decorativas. Recomendado en equipos antiguos o si la página va lenta.</p>
             </div>
             <select id="perfModeSelect" class="settings-select settings-select-compact">
               <option value="auto">Automático</option>
@@ -1312,8 +1502,8 @@
 
           <div class="setting-item">
             <div class="setting-info">
-              <label for="notificationsToggle" class="setting-label">Notificaciones en la aplicación</label>
-              <p class="setting-desc">Si está activado, recibirás avisos dentro de la aplicación cuando se añadan nuevos capítulos o animes al catálogo.</p>
+              <label for="notificationsToggle" class="setting-label">Avisos de capítulos nuevos</label>
+              <p class="setting-desc">Muestra en la campana cuando se añaden capítulos o animes al catálogo.</p>
             </div>
             <label class="switch">
               <input type="checkbox" id="notificationsToggle">
@@ -1323,26 +1513,40 @@
 
           <div class="setting-item">
             <div class="setting-info">
-              <label for="autoSkipIntroToggle" class="setting-label">Saltar Intro / Outro Automáticamente</label>
-              <p class="setting-desc">Si está activado, el reproductor omitirá la intro y outro automáticamente al alcanzar su inicio.</p>
+              <span class="setting-label">Liberar espacio</span>
+              <p class="setting-desc">Borra las imágenes y archivos de la app guardados en este navegador y recarga la página. No toca tu historial ni tus listas. <span id="settings-cache-size" class="settings-cache-size"></span></p>
             </div>
-            <label class="switch">
-              <input type="checkbox" id="autoSkipIntroToggle">
-              <span class="slider round"></span>
-            </label>
+            <button type="button" class="btn btn-secondary settings-action-btn" id="settings-clear-cache-btn"><i data-lucide="trash-2"></i> Borrar caché</button>
           </div>
 
-          <div class="setting-item">
-            <div class="setting-info">
-              <label for="autoPlayNextToggle" class="setting-label">Reproducción Automática del Siguiente Episodio</label>
-              <p class="setting-desc">Si está activado, el reproductor iniciará la cuenta atrás y reproducirá el siguiente capítulo automáticamente.</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="autoPlayNextToggle" checked>
-              <span class="slider round"></span>
-            </label>
+          <details class="settings-shortcuts">
+            <summary><i data-lucide="keyboard"></i> Atajos de teclado del reproductor</summary>
+            <dl class="settings-shortcuts-list">
+              <div><dt><kbd>Espacio</kbd> <kbd>K</kbd></dt><dd>Pausa / reproducir</dd></div>
+              <div><dt><kbd>←</kbd> <kbd>→</kbd> <kbd>J</kbd> <kbd>L</kbd></dt><dd>Retroceder / avanzar 10 s</dd></div>
+              <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Volumen</dd></div>
+              <div><dt><kbd>M</kbd></dt><dd>Silenciar</dd></div>
+              <div><dt><kbd>F</kbd></dt><dd>Pantalla completa</dd></div>
+              <div><dt><kbd>C</kbd></dt><dd>Subtítulos sí / no</dd></div>
+              <div><dt><kbd>Z</kbd> <kbd>X</kbd></dt><dd>Adelantar / retrasar subtítulos 0,25 s</dd></div>
+              <div><dt><kbd>N</kbd></dt><dd>Siguiente episodio</dd></div>
+              <div><dt><kbd>S</kbd> <kbd>&lt;</kbd> <kbd>&gt;</kbd></dt><dd>Velocidad</dd></div>
+              <div><dt><kbd>B</kbd></dt><dd>Volumen extra</dd></div>
+              <div><dt><kbd>0</kbd>–<kbd>9</kbd></dt><dd>Saltar al 0 %–90 %</dd></div>
+              <div><dt><kbd>?</kbd></dt><dd>Ver todos los atajos</dd></div>
+            </dl>
+          </details>
+        </section>
+
+        <section class="settings-card" id="settings-sec-account" aria-labelledby="settings-sec-account-title">
+          <h3 class="settings-section-title" id="settings-sec-account-title"><i data-lucide="user"></i> Cuenta</h3>
+          <div class="settings-links">
+            <a href="#/profiles" class="settings-link"><i data-lucide="users"></i><span>Cambiar o administrar perfiles</span><i data-lucide="chevron-right"></i></a>
+            <a href="#/stats" class="settings-link"><i data-lucide="bar-chart-2"></i><span>Mis estadísticas</span><i data-lucide="chevron-right"></i></a>
+            <a href="#/history" class="settings-link"><i data-lucide="history"></i><span>Historial de lo que has visto</span><i data-lucide="chevron-right"></i></a>
+            <button type="button" class="settings-link settings-link-danger" id="settings-logout-btn"><i data-lucide="log-out"></i><span>Cerrar sesión en este dispositivo</span><i data-lucide="chevron-right"></i></button>
           </div>
-        </div>
+        </section>
 
         <a href="#/app" class="settings-app-card">
           <i data-lucide="smartphone" class="settings-app-icon"></i>
@@ -1487,8 +1691,10 @@
         </div>
       </div>
 
-      <!-- Play Button -->
+      <!-- Play Button & Mark Watched Button -->
+      <button type="button" class="btn btn-secondary btn-block btn-play-large mb-12" id="ep-detail-reveal-btn" style="display: none;"><i data-lucide="eye"></i> Mostrar detalles</button>
       <button class="btn btn-primary btn-block btn-play-large" id="ep-detail-play-btn"><i data-lucide="play"></i> Reproducir Capítulo</button>
+      <button type="button" class="btn btn-secondary btn-block btn-play-large mt-12" id="ep-detail-watched-btn"><i data-lucide="check" id="ep-detail-watched-icon"></i> <span id="ep-detail-watched-text">Marcar como visto</span></button>
     </div>
   </div>
   <!-- PROFILE MODALS -->
@@ -1549,8 +1755,9 @@
           <label class="profile-field-label" for="profile-daily-limit-input">Tiempo de pantalla al día (minutos, vacío = sin límite)</label>
           <input type="number" id="profile-daily-limit-input" class="input-text" min="15" max="1440" step="5" inputmode="numeric" placeholder="Ej: 90">
 
-          <label class="profile-field-label" for="profile-pin-input">PIN (opcional)</label>
-          <input type="password" id="profile-pin-input" class="input-text" placeholder="4 dígitos para proteger el perfil" maxlength="4" inputmode="numeric" autocomplete="new-password">
+          <label class="profile-field-label" for="profile-pin-input">PIN (opcional, 4 a 6 dígitos)</label>
+          <input type="password" id="profile-pin-input" class="input-text" placeholder="4 a 6 dígitos para proteger el perfil" minlength="4" maxlength="6" pattern="[0-9]{4,6}" inputmode="numeric" autocomplete="new-password">
+          <span class="profile-field-hint">Introduce de 4 a 6 dígitos numéricos</span>
           <label class="form-checkbox-label" id="profile-remove-pin-row" style="display: none;">
             <input type="checkbox" id="profile-remove-pin-input"> Quitar el PIN de este perfil
           </label>
@@ -1588,28 +1795,35 @@
 
   <!-- PIN Entry Modal -->
   <div class="pin-modal-overlay" id="pin-entry-modal" style="display: none; z-index: 2000;">
-    <div class="pin-modal pin-modal-compact">
+    <form id="pin-entry-form" class="pin-modal pin-modal-compact" novalidate>
       <h3 class="modal-title">Ingresa el PIN</h3>
       <p id="pin-entry-profile-name" class="pin-profile-name"></p>
       
-      <div class="pin-inputs-row">
-        <input type="password" id="pin-digit-1" class="pin-digit-input" maxlength="1" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" aria-label="Dígito 1 del PIN">
-        <input type="password" id="pin-digit-2" class="pin-digit-input" maxlength="1" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" aria-label="Dígito 2 del PIN">
-        <input type="password" id="pin-digit-3" class="pin-digit-input" maxlength="1" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" aria-label="Dígito 3 del PIN">
-        <input type="password" id="pin-digit-4" class="pin-digit-input" maxlength="1" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" aria-label="Dígito 4 del PIN">
-      </div>
+      <label for="pin-entry-input" class="visually-hidden">PIN del perfil (4 a 6 dígitos)</label>
+      <input type="password" id="pin-entry-input" class="input-text pin-single-input" minlength="4" maxlength="6" pattern="[0-9]{4,6}" inputmode="numeric" autocomplete="current-password" placeholder="PIN de 4 a 6 dígitos" required aria-describedby="pin-entry-error pin-format-hint">
+      <p id="pin-format-hint" class="pin-format-hint">Introduce de 4 a 6 dígitos</p>
       
-      <div id="pin-entry-error" class="login-error-msg" style="display: none;">PIN incorrecto</div>
+      <div id="pin-entry-error" class="login-error-msg" role="alert" style="display: none;">PIN incorrecto</div>
       
       <div class="pin-buttons pin-buttons-center">
-        <button class="btn btn-secondary" id="btn-cancel-pin">Cancelar</button>
+        <button type="button" class="btn btn-secondary" id="btn-cancel-pin">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="btn-submit-pin">Entrar</button>
       </div>
-    </div>
+    </form>
   </div>
 
   <!-- USER LOGIN / REGISTER MODAL -->
-  <div class="pin-modal-overlay" id="login-modal" style="display: none; z-index: 2000;">
+  <!-- Full-screen sign-in: form on the left, the library's own posters running as film reels
+       on the right with a "Hoy en emisión" departures board (filled by main.js). -->
+  <div class="pin-modal-overlay auth-screen" id="login-modal" style="display: none; z-index: 2000;">
     <div class="pin-modal login-modal-dialog">
+      <button type="button" class="auth-close" id="login-modal-cancel" aria-label="Cerrar" title="Cerrar"><i data-lucide="x"></i></button>
+      <div class="auth-brand">
+        <img src="/assets/branding/icon-64.png" alt="" width="40" height="40">
+        <span class="auth-brand-name">Kura<span>Stream</span></span>
+      </div>
+      <p class="auth-tagline">Tu biblioteca de anime, en casa y para toda la familia.</p>
+
       <!-- Tabs -->
       <div class="login-tabs-header">
         <button type="button" id="tab-login" class="login-tab active">Iniciar Sesión</button>
@@ -1617,22 +1831,33 @@
       </div>
 
       <h3 id="login-modal-title" class="modal-title">Inicia sesión en tu cuenta</h3>
-      
+
       <form id="login-form" novalidate>
         <div class="form-group">
           <input type="text" id="login-username-input" class="input-text" placeholder="Nombre de usuario" aria-label="Nombre de usuario" autocomplete="username" autocapitalize="none" spellcheck="false">
         </div>
-        <div class="form-group">
+        <div class="form-group password-input-wrapper">
           <input type="password" id="login-password-input" class="input-text" placeholder="Contraseña" aria-label="Contraseña" autocomplete="current-password">
+          <button type="button" id="login-password-toggle" class="btn-password-toggle" aria-label="Mostrar contraseña" title="Mostrar contraseña">
+            <i data-lucide="eye" id="login-password-eye"></i>
+          </button>
         </div>
         <div id="login-error-msg" class="login-error-msg" role="alert" style="display: none;">Usuario o contraseña incorrectos</div>
 
-        <div class="pin-buttons pin-buttons-end">
-          <button type="button" class="btn btn-secondary" id="login-modal-cancel">Cancelar</button>
-          <button type="submit" class="btn btn-primary" id="login-modal-submit">Iniciar Sesión</button>
-        </div>
+        <button type="submit" class="btn btn-primary auth-submit" id="login-modal-submit">Iniciar Sesión</button>
       </form>
       <a href="#/app" class="login-app-link" id="login-app-link"><i data-lucide="smartphone"></i> Descargar la app para Android</a>
+    </div>
+    <div class="auth-showcase" aria-hidden="true">
+      <div class="auth-reel" id="auth-reel"></div>
+      <div class="auth-board" id="auth-board" hidden>
+        <div class="auth-board-head">
+          <span class="auth-board-live"></span>
+          <span>Hoy en emisión</span>
+          <span class="auth-board-day" id="auth-board-day"></span>
+        </div>
+        <ol class="auth-board-list" id="auth-board-list"></ol>
+      </div>
     </div>
   </div>
 
@@ -1659,14 +1884,15 @@
         <!-- Tab 1: Unirse -->
         <div id="party-content-join">
           <h3 class="modal-title mb-8">Entrar a un Watch Party</h3>
-          <p class="modal-subtitle">Ingresa el código que te compartió tu amigo para ver juntos en sincronía.</p>
+          <p class="modal-subtitle">Ingresa el código o pega el enlace compartido para ver juntos en sincronía.</p>
           <div class="form-group">
-            <label class="form-label">Código de Sala</label>
-            <input type="text" id="party-join-code-input" class="party-code-input" placeholder="Ej: KURA-9X2F">
+            <label class="form-label" for="party-join-code-input">Código o enlace de la sala</label>
+            <input type="text" id="party-join-code-input" class="party-code-input" placeholder="KURA-... o pega el enlace" autocomplete="off" spellcheck="false">
+            <p class="party-input-hint">Puedes pegar el enlace completo (#/party/KURA-...) o solo el código.</p>
           </div>
           <div class="form-group">
-            <label class="form-label">Tu Nombre o Apodo</label>
-            <input type="text" id="party-join-name-input" class="input-text" placeholder="Tu apodo">
+            <label class="form-label" for="party-join-name-input">Tu nombre o apodo</label>
+            <input type="text" id="party-join-name-input" class="input-text" placeholder="Tu nombre o apodo" maxlength="32">
           </div>
           <div id="party-join-error" class="login-error-msg" style="display: none;"></div>
           <div class="party-actions-end">
@@ -1747,8 +1973,8 @@
   <!-- Lucide Icons Bundle (Local Vendor) -->
   <script src="/vendor/lucide/lucide.min.js"></script>
   <!-- Global scripts -->
-  <script src="/js/main.js?v=2026.10.05-security" type="module"></script>
-  <script src="player.js?v=2026.10.05-security" type="module"></script>
+  <script src="/js/main.js?v=2026.11.17-station-playback" type="module"></script>
+  <script src="player.js?v=2026.11.17-station-playback" type="module"></script>
   <!-- Service Worker Registration for PWA (+ "new version available" prompt) -->
   <script src="/js/boot/sw_register.js"></script>
 </body>

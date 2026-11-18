@@ -11,18 +11,21 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import com.kurastream.app.core.model.*
 import com.kurastream.app.core.player.*
+import com.kurastream.app.core.network.KuraServer
 import com.kurastream.app.core.network.PartyRealtimeEvent
 import com.kurastream.app.core.preferences.KuraPreferencesDataSource
 import com.kurastream.app.core.preferences.UserSessionPreferences
 import com.kurastream.app.core.repository.ActivePartySession
 import com.kurastream.app.core.repository.CatalogRepository
 import com.kurastream.app.core.repository.HistoryRepository
+import com.kurastream.app.core.repository.ProgressIdentity
 import com.kurastream.app.core.repository.WatchPartyRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import javax.inject.Inject
+import kotlin.coroutines.resume
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @HiltViewModel
@@ -34,7 +37,8 @@ class PlayerViewModel @Inject constructor(
     private val preferencesDataSource: KuraPreferencesDataSource,
     private val playbackConnectionManager: PlaybackConnectionManager,
     private val watchPartyRepository: WatchPartyRepository,
-    private val partyPlaybackContext: com.kurastream.app.core.player.PartyPlaybackContext
+    private val partyPlaybackContext: com.kurastream.app.core.player.PartyPlaybackContext,
+    private val sleepTimer: SleepTimer
 ) : ViewModel() {
 
     val episodeId: String = checkNotNull(savedStateHandle["episodeId"])
@@ -54,6 +58,8 @@ class PlayerViewModel @Inject constructor(
     private var partyChatOpen = false
 
     private var player: Player? = null
+    private var startupJob: Job? = null
+    private var hasLoadedStream = false
     private var progressTrackingJob: Job? = null
     private var autoHideControlsJob: Job? = null
     private var nextCountdownJob: Job? = null
@@ -63,6 +69,10 @@ class PlayerViewModel @Inject constructor(
     private var baseUrl: String = ""
     private var userPreferences = UserSessionPreferences()
     private var hasAppliedCodecFallback = false
+
+    /** The raw file failed on this device once: the rest of the episode goes through the server's remux. */
+    private var rawDirectDisabled = false
+    private var networkRetries = 0
     private var lastSavedProgress = 0f
     private var speedBeforeTemporary2x: Float? = null
 
@@ -74,13 +84,30 @@ class PlayerViewModel @Inject constructor(
     private var sideloadedSubtitleWanted = false
     private var introAutoSkipped = false
     private var creditsAutoSkipped = false
+    private var outroAutoSkipped = false
     private var lastPartySeekAtMs = 0L
     private var lastHostHeartbeatAtMs = 0L
+    private var lastReceivedSyncTimestampMs = 0L
+    private var lastAppliedSyncTimestampMs = 0L
+    private var pendingPartySyncDecision: SyncDecision? = null
+    private var pendingPartySyncTimestampMs = 0L
+    private var pendingPartySyncJob: Job? = null
+    private var isChangingEpisode = false
     private var isCleared = false
+
+    /** Set once the next episode's screen took the shared player over; from then on this one is inert. */
+    @Volatile
+    private var playbackRevoked = false
+
+    /** Who this playback's progress belongs to, fixed when the screen opens (see HistoryRepository.saveProgress). */
+    private var progressIdentity: ProgressIdentity? = null
 
     /** Remux seeks are coalesced: every one restarts ffmpeg on the server. */
     private var pendingSeekJob: Job? = null
     private var pendingSeekTarget: Float? = null
+
+    /** Waiting for the server to say where a remux will really start (see CatalogRepository.remuxStart). */
+    private var remuxStartJob: Job? = null
 
     /** "Up next" card: shown with the credits (or the last 20 s); dismissed by "Ver créditos". */
     private var upNextDismissed = false
@@ -93,6 +120,7 @@ class PlayerViewModel @Inject constructor(
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackRevoked) return
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
                     _playerState.update { it.copy(isBuffering = true) }
@@ -106,12 +134,23 @@ class PlayerViewModel @Inject constructor(
                         (playerDur / 1000f).coerceAtLeast(0f)
                     }
                     hasRetried503 = false
+                    networkRetries = 0
+                    // Playing again (e.g. after picking another track while waiting): a pending 503
+                    // retry would restart the stream that just recovered.
+                    retry503Job?.cancel()
+                    retry503Job = null
                     _playerState.update {
-                        it.copy(isBuffering = false, durationSeconds = duration)
+                        it.copy(isBuffering = false, durationSeconds = duration, isTranscodingBusy = false, retryAfterSeconds = null)
+                    }
+                    if (pendingPartySyncDecision != null) {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastPartySeekAtMs >= PARTY_SEEK_COOLDOWN_MS) {
+                            applyPendingPartySync()
+                        }
                     }
                 }
                 Player.STATE_ENDED -> {
-                    onPlaybackEnded()
+                    if (pendingSeekTarget == null) onPlaybackEnded()
                 }
                 Player.STATE_IDLE -> {}
             }
@@ -122,6 +161,7 @@ class PlayerViewModel @Inject constructor(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (playbackRevoked) return
             _playerState.update { it.copy(isPlaying = isPlaying) }
             if (isPlaying) {
                 startProgressTracker()
@@ -133,6 +173,7 @@ class PlayerViewModel @Inject constructor(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (playbackRevoked || pendingSeekTarget != null) return
             _playerState.value.episode?.let { handlePlaybackError(error, it) }
         }
     }
@@ -140,6 +181,12 @@ class PlayerViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             userPreferences = preferencesDataSource.preferencesFlow.first()
+            sleepTimer.onProfileChanged(userPreferences.activeProfileId ?: "")
+            progressIdentity = ProgressIdentity(
+                serverId = userPreferences.activeServerId ?: "",
+                username = userPreferences.activeUsername ?: "",
+                profileId = userPreferences.activeProfileId ?: ""
+            )
             baseUrl = userPreferences.activeServerUrl ?: ""
             _playerState.update {
                 it.copy(
@@ -148,20 +195,29 @@ class PlayerViewModel @Inject constructor(
                 )
             }
 
-            playbackConnectionManager.getPlayer { p ->
-                // The controller connects asynchronously; the screen may already be gone.
-                if (isCleared) return@getPlayer
-                player = p
-                p.addListener(playerListener)
-                viewModelScope.launch {
-                    // The profile's daily screen-time budget ran out: stop and say why
-                    historyRepository.screenTimeLimitReached.collect {
-                        player?.pause()
-                        _hudMessages.tryEmit("Se acabó el tiempo de pantalla de hoy para este perfil")
+            startPlayback()
+        }
+
+        viewModelScope.launch {
+            historyRepository.screenTimeLimitReached.collect {
+                if (playbackRevoked || !hasLoadedStream) return@collect
+                player?.pause()
+                _hudMessages.tryEmit("Se acabó el tiempo de pantalla de hoy para este perfil")
+            }
+        }
+
+        // Observe player disconnection
+        viewModelScope.launch {
+            playbackConnectionManager.player.collect { connectedPlayer ->
+                if (connectedPlayer == null && player != null) {
+                    player?.removeListener(playerListener)
+                    player = null
+                    _playerState.update {
+                        it.copy(
+                            isBuffering = false,
+                            errorMessage = "Se perdió la conexión con el reproductor"
+                        )
                     }
-                }
-                viewModelScope.launch {
-                    loadEpisodeAndInitPlayer()
                 }
             }
         }
@@ -169,6 +225,10 @@ class PlayerViewModel @Inject constructor(
         // Track active Watch Party session
         viewModelScope.launch {
             watchPartyRepository.activeSession.collect { session ->
+                if (session != null) {
+                    sleepTimer.clearAutoAdvanceBlock()
+                    if (sleepTimer.isActive) sleepTimer.cancel()
+                }
                 if (session != null && _playerState.value.playbackSpeed != 1f) {
                     // Everyone in a room plays at 1x (same rule as the web); otherwise guests drift.
                     speedBeforeTemporary2x = null
@@ -198,6 +258,9 @@ class PlayerViewModel @Inject constructor(
                     is PartyRealtimeEvent.MessagesBatch -> appendPartyMessages(event.messages)
                     is PartyRealtimeEvent.Message -> appendPartyMessages(listOf(event.message))
                     is PartyRealtimeEvent.RoomClosed -> {
+                        pendingPartySyncJob?.cancel()
+                        pendingPartySyncJob = null
+                        pendingPartySyncDecision = null
                         partyPlaybackContext.clear()
                         watchPartyRepository.stopListening()
                         watchPartyRepository.setActiveSession(null)
@@ -213,32 +276,124 @@ class PlayerViewModel @Inject constructor(
                 }
             }
         }
+
+        // Observe Sleep Timer state
+        viewModelScope.launch {
+            sleepTimer.state.collect { state ->
+                when (state) {
+                    is SleepTimerState.Active -> {
+                        _playerState.update {
+                            it.copy(isSleepTimerActive = true, sleepTimerText = state.label)
+                        }
+                    }
+                    is SleepTimerState.Inactive -> {
+                        _playerState.update {
+                            it.copy(isSleepTimerActive = false, sleepTimerText = null)
+                        }
+                    }
+                    is SleepTimerState.Expired -> {
+                        _playerState.update {
+                            it.copy(isSleepTimerActive = false, sleepTimerText = null)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Periodic ticker for sleep timer expiration check
+        viewModelScope.launch {
+            while (true) {
+                if (watchPartyRepository.activeSession.value != null) {
+                    sleepTimer.clearAutoAdvanceBlock()
+                    if (sleepTimer.isActive) sleepTimer.cancel()
+                } else {
+                    val st = sleepTimer.tick()
+                    if (st is SleepTimerState.Expired) {
+                        onSleepTimerExpired()
+                    }
+                }
+                delay(1000)
+            }
+        }
     }
 
-    private suspend fun loadEpisodeAndInitPlayer() {
+    private fun startPlayback() {
+        if (startupJob?.isActive == true) return
+        startupJob = viewModelScope.launch {
+            loadEpisodeAndInitPlayer()
+        }
+    }
+
+    private suspend fun awaitPlayer(): Player? = suspendCancellableCoroutine { continuation ->
+        playbackConnectionManager.getPlayer(
+            onError = { error ->
+                if (continuation.isActive) {
+                    _playerState.update {
+                        it.copy(
+                            isBuffering = false,
+                            errorMessage = "Error al conectar con el reproductor: ${error.message ?: "error de conexión"}"
+                        )
+                    }
+                    continuation.resume(null)
+                }
+            }
+        ) { connected ->
+            if (continuation.isActive) continuation.resume(connected)
+        }
+    }
+
+    private suspend fun loadEpisodeAndInitPlayer(): Unit = coroutineScope {
+        sleepTimer.clearAutoAdvanceBlock()
         _playerState.update { it.copy(isBuffering = true, errorMessage = null) }
 
-        // Fetch episode details using GET /api/episodes/{id} directly
-        val epResult = catalogRepository.getEpisodeDetails(episodeId)
+        // The episode, resume point and MediaController connection can all start independently.
+        val controller = async { player ?: awaitPlayer() }
+        val episode = async { catalogRepository.getEpisodeDetails(episodeId) }
+        val resume = async { loadResumePosition(episode) }
+        val showDetail = async {
+            val showId = episode.await().getOrNull()?.showId
+            if (showId.isNullOrBlank()) null else catalogRepository.getShowDetails(showId).getOrNull()
+        }
+        val connected = controller.await()
+        if (connected == null) {
+            episode.cancel()
+            resume.cancel()
+            showDetail.cancel()
+            return@coroutineScope
+        }
+        val epResult = episode.await()
         if (epResult.isFailure) {
+            resume.cancel()
             _playerState.update {
                 it.copy(
                     isBuffering = false,
                     errorMessage = "Episodio no encontrado en el servidor: ${epResult.exceptionOrNull()?.message}"
                 )
             }
-            return
+            return@coroutineScope
         }
-
         val ep = epResult.getOrThrow()
-
-        // Fetch show details using showId from episode
-        val showResult = if (ep.showId.isNotBlank()) catalogRepository.getShowDetails(ep.showId) else null
-        val show = showResult?.getOrNull()?.show
-
-        // Regular seasons in order, specials after them (and never auto-advancing across).
-        val sortedEpisodes = EpisodeOrder.ordered(showResult?.getOrNull()?.episodes.orEmpty())
+        val detail = showDetail.await()
+        val show = detail?.show
+        val sortedEpisodes = EpisodeOrder.ordered(detail?.episodes.orEmpty())
         val nextEp = EpisodeOrder.next(sortedEpisodes, episodeId)
+
+        val session = watchPartyRepository.activeSession.value
+        val isWatchParty = session != null
+        val resumeSeconds = if (isWatchParty) {
+            resume.cancel()
+            0f
+        } else {
+            resume.await()
+        }
+        if (isCleared || playbackRevoked) return@coroutineScope
+        if (playerFlow.value !== connected) {
+            _playerState.update {
+                it.copy(isBuffering = false, errorMessage = "Se perdió la conexión con el reproductor")
+            }
+            return@coroutineScope
+        }
+        player = connected
 
         // Initial tracks: preferred audio language; subtitles only when the audio is not already in
         // the viewer's language (a Spanish dub starts without Spanish subtitles).
@@ -267,26 +422,39 @@ class PlayerViewModel @Inject constructor(
             )
         }
 
-        // Resume point: the server is the source of truth (the local cache is empty on a fresh install
-        // and stale after watching on another device). Finished episodes restart from the beginning.
-        val serverProgress = historyRepository.getProgress(episodeId)
-        val resumeSeconds = if (serverProgress != null) {
-            if (serverProgress.completed) 0f else serverProgress.progressSeconds
+        // Guests join where the room is, including the host's pause state.
+        val roomSync = watchPartyRepository.lastRoomSync()
+            ?.takeIf { session != null && !session.isHost && (it.episodeId.isNullOrBlank() || it.episodeId == episodeId) }
+        if (roomSync != null) {
+            lastPartySync = roomSync
+            val roomAt = WatchPartySyncController.expectedHostPositionSeconds(roomSync, System.currentTimeMillis())
+            setupPlayerInstance(ep, roomAt, preferredAudioIdx, preferredSubIdx, initialPlayWhenReady = roomSync.isPlaying)
         } else {
-            val cached = historyRepository.getCachedHistory(
-                serverId = userPreferences.activeServerId ?: "",
-                username = userPreferences.activeUsername ?: "",
-                profileId = userPreferences.activeProfileId ?: ""
-            ).firstOrNull()?.firstOrNull { it.episodeId == episodeId }
-            if (cached == null || cached.completed) 0f else cached.progressSeconds
+            val effectiveResume = ResumePlaybackRules.calculateInitialResumePosition(resumeSeconds, isWatchParty)
+            setupPlayerInstance(ep, effectiveResume, preferredAudioIdx, preferredSubIdx, initialPlayWhenReady = true)
         }
-
-        setupPlayerInstance(ep, resumeSeconds, preferredAudioIdx, preferredSubIdx, initialPlayWhenReady = true)
         // Offer "start over" only for a meaningful resume point, and never inside a Watch Party
         // (the room decides the position there).
-        if (resumeSeconds >= RESUME_NOTICE_MIN_SECONDS && watchPartyRepository.activeSession.value == null) {
+        if (resumeSeconds >= RESUME_NOTICE_MIN_SECONDS && !isWatchParty) {
             _playerState.update { it.copy(resumedFromSeconds = resumeSeconds) }
         }
+    }
+
+    private suspend fun loadResumePosition(episode: Deferred<Result<Episode>>): Float {
+        // An unsent local position is newer than the server copy.
+        val pendingSeconds = historyRepository.pendingPosition(progressIdentity, episodeId)
+        if (pendingSeconds != null) {
+            val duration = episode.await().getOrNull()?.duration ?: 0f
+            return if (duration > 0f && pendingSeconds >= duration * 0.92f) 0f else pendingSeconds
+        }
+        val serverProgress = historyRepository.getProgress(episodeId)
+        if (serverProgress != null) return if (serverProgress.completed) 0f else serverProgress.progressSeconds
+        val cached = historyRepository.getCachedHistory(
+            serverId = userPreferences.activeServerId.orEmpty(),
+            username = userPreferences.activeUsername.orEmpty(),
+            profileId = userPreferences.activeProfileId.orEmpty()
+        ).firstOrNull()?.firstOrNull { it.episodeId == episodeId }
+        return if (cached == null || cached.completed) 0f else cached.progressSeconds
     }
 
     /** Remembered across episodes and sessions; 0 restores the subtitle file's own sizes. */
@@ -333,13 +501,21 @@ class PlayerViewModel @Inject constructor(
         initialPlayWhenReady: Boolean? = null
     ) {
         val p = player ?: return
-        playbackConnectionManager.claim(this)
+        // A late load/retry of an episode whose screen was already replaced must not take the player back.
+        if (playbackRevoked) return
+        playbackConnectionManager.claim(this) { onPlaybackTakenOver() }
+        retry503Job?.cancel()
+        retry503Job = null
         pendingSeekJob?.cancel()
         pendingSeekJob = null
         pendingSeekTarget = null
 
+        remuxStartJob?.cancel()
+        remuxStartJob = null
+
         val wasPlaying = initialPlayWhenReady ?: (p.playWhenReady && p.playbackState != Player.STATE_ENDED)
         val currentSpeed = _playerState.value.playbackSpeed
+        val decoders = if (rawDirectDisabled) RemuxOnlyDecoders else com.kurastream.app.core.player.DeviceVideoDecoders
 
         val resolved = StreamResolver.resolvePlaybackStream(
             baseUrl = baseUrl,
@@ -347,9 +523,61 @@ class PlayerViewModel @Inject constructor(
             requestedResumePositionSeconds = resumePositionSeconds,
             selectedAudioTrackIndex = audioTrackIndex,
             forceH264 = forceH264,
-            decoders = com.kurastream.app.core.player.DeviceVideoDecoders
+            decoders = decoders
         )
 
+        if (!resolved.isDirectPlay && resolved.streamStartOffsetSeconds > 0f && !forceH264) {
+            // A remux that does not start at 0: ask where it will really begin before loading it. Until then the
+            // target is "where we are" (the tracker ignores the outgoing stream while a seek is pending).
+            pendingSeekTarget = resumePositionSeconds
+            _playerState.update { it.copy(absolutePositionSeconds = resumePositionSeconds, isBuffering = true) }
+            remuxStartJob = viewModelScope.launch {
+                val start = withTimeoutOrNull(REMUX_START_TIMEOUT_MS) {
+                    catalogRepository.remuxStart(
+                        episodeId = episode.id,
+                        startSeconds = resumePositionSeconds,
+                        audioTrack = StreamResolver.resolveAudioTrackBackendParam(episode, audioTrackIndex),
+                        ticket = partyPlaybackContext.streamCapabilityToken.value
+                    )
+                }
+                remuxStartJob = null
+                pendingSeekTarget = null
+                if (playbackRevoked || isCleared || player !== p) return@launch
+                if (start == null) {
+                    _playerState.update {
+                        it.copy(
+                            isBuffering = false,
+                            errorMessage = "No se pudo ajustar la posición. Reintenta o procesa y envía el archivo desde la PC."
+                        )
+                    }
+                    return@launch
+                }
+                val aligned = StreamResolver.resolvePlaybackStream(
+                    baseUrl = baseUrl,
+                    episode = episode,
+                    requestedResumePositionSeconds = resumePositionSeconds,
+                    selectedAudioTrackIndex = audioTrackIndex,
+                    forceH264 = forceH264,
+                    decoders = decoders,
+                    remuxStart = start
+                )
+                loadResolvedStream(p, episode, aligned, audioTrackIndex, subtitleTrackIndex, wasPlaying, currentSpeed)
+            }
+            return
+        }
+        loadResolvedStream(p, episode, resolved, audioTrackIndex, subtitleTrackIndex, wasPlaying, currentSpeed)
+    }
+
+    private fun loadResolvedStream(
+        p: Player,
+        episode: Episode,
+        resolved: ResolvedStream,
+        audioTrackIndex: Int,
+        subtitleTrackIndex: Int,
+        wasPlaying: Boolean,
+        currentSpeed: Float
+    ) {
+        p.removeListener(playerListener)
         currentStreamIsDirect = resolved.isDirectPlay
         clientSelectsTracks = resolved.clientSelectsTracks
         sideloadedSubtitleWanted = false
@@ -358,7 +586,13 @@ class PlayerViewModel @Inject constructor(
             it.copy(
                 streamStartOffsetSeconds = resolved.streamStartOffsetSeconds,
                 positionSeconds = 0f,
-                absolutePositionSeconds = resolved.streamStartOffsetSeconds,
+                // A direct stream starts at 0 and seeks: until that seek lands, the target is where "we are".
+                // (Reporting 0 here sent a retry, a fallback or a second track change back to the beginning.)
+                absolutePositionSeconds = if (resolved.requiresInternalSeek) {
+                    resolved.targetSeekPositionSeconds
+                } else {
+                    resolved.streamStartOffsetSeconds
+                },
                 isBuffering = true
             )
         }
@@ -373,13 +607,11 @@ class PlayerViewModel @Inject constructor(
             .setUri(resolved.streamUrl)
             .setMediaMetadata(metadata)
 
-        // Sideload subtitle track if selected and not bitmap
         if (subtitleTrackIndex >= 0 && subtitleTrackIndex < episode.subtitleTracks.size) {
             val subTrack = episode.subtitleTracks[subtitleTrackIndex]
             if (subTrack.isBitmap) {
-                _playerState.update {
-                    it.copy(errorMessage = "Subtítulos bitmap (PGS/VobSub) no son compatibles con el renderizador de texto")
-                }
+                _hudMessages.tryEmit("Subtítulos no compatibles")
+                _playerState.update { it.copy(selectedSubtitleTrackIndex = -1) }
             } else {
                 // /api/subtitles converts every track (embedded, SRT, VTT) to ASS, so the MIME type is
                 // always SSA regardless of the source format.
@@ -402,24 +634,28 @@ class PlayerViewModel @Inject constructor(
 
         // A raw file carries every subtitle track of its own too: only the sideloaded one (or none) may show.
         // Anything chosen for the previous item must not leak into this one, hence the reset.
+        // Raw file: ask for the chosen audio language up front, so playback does not start on the file's default
+        // track and switch a moment later (applyClientTrackSelection still settles same-language tracks).
+        val wantedAudioLanguage = episode.audioTracks.getOrNull(audioTrackIndex)?.language?.trim()
+            ?.takeIf { clientSelectsTracks && it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_AUDIO)
             .clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_TEXT)
+            .setPreferredAudioLanguage(wantedAudioLanguage)
             .setTrackTypeDisabled(
                 androidx.media3.common.C.TRACK_TYPE_TEXT,
                 clientSelectsTracks && !sideloadedSubtitleWanted
             )
             .build()
 
-        p.setMediaItem(mediaItemBuilder.build())
-        p.prepare()
-
-        if (resolved.requiresInternalSeek) {
-            p.seekTo((resolved.targetSeekPositionSeconds * 1000).toLong())
-        }
-
+        // Install the item at its resume point before preparing, and ignore events from the outgoing item.
+        val startMs = if (resolved.requiresInternalSeek) (resolved.targetSeekPositionSeconds * 1000).toLong() else 0L
+        p.setMediaItem(mediaItemBuilder.build(), startMs)
+        hasLoadedStream = true
+        p.addListener(playerListener)
         p.setPlaybackSpeed(currentSpeed)
         p.playWhenReady = wasPlaying
+        p.prepare()
         _playerState.update { it.copy(playWhenReady = wasPlaying, playbackSpeed = currentSpeed) }
         startProgressTracker()
     }
@@ -460,10 +696,25 @@ class PlayerViewModel @Inject constructor(
     }
 
     private fun handlePlaybackError(error: PlaybackException, episode: Episode) {
-        val isDecoderFailure = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+        // 3xxx = the container could not be parsed, 4xxx = a decoder failed or refused the format,
+        // 5xxx = the audio output failed. All of them mean "this device cannot play the file as it is".
+        val isDeviceFailure = error.errorCode in 3000..5999
+        val isDecoderFailure = error.errorCode in 4000..4999
 
-        if (isDecoderFailure && !hasAppliedCodecFallback) {
+        if (isDeviceFailure && clientSelectsTracks && !rawDirectDisabled) {
+            // First step down: the server remuxes (video copied, audio to AAC). Far cheaper than a transcode.
+            rawDirectDisabled = true
+            setupPlayerInstance(
+                episode = episode,
+                resumePositionSeconds = _playerState.value.absolutePositionSeconds,
+                audioTrackIndex = _playerState.value.selectedAudioTrackIndex,
+                subtitleTrackIndex = _playerState.value.selectedSubtitleTrackIndex,
+                forceH264 = hasAppliedCodecFallback
+            )
+            return
+        }
+
+        if (isDecoderFailure && !KuraServer.isProduction && !hasAppliedCodecFallback) {
             hasAppliedCodecFallback = true
             val currentPos = _playerState.value.absolutePositionSeconds
             setupPlayerInstance(
@@ -480,14 +731,14 @@ class PlayerViewModel @Inject constructor(
         val causeMsg = error.cause?.message ?: ""
         val invalidResponseCode = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)
             ?: (error.cause?.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)
-        val is503 = invalidResponseCode?.responseCode == 503 || causeMsg.contains("503")
+        val is503 = invalidResponseCode?.responseCode == 503
 
         if (is503) {
             if (!hasRetried503) {
                 hasRetried503 = true
-                val retryAfterSec = invalidResponseCode?.headerFields?.get("Retry-After")?.firstOrNull()?.toIntOrNull()
-                    ?: invalidResponseCode?.headerFields?.get("retry-after")?.firstOrNull()?.toIntOrNull()
-                    ?: 5
+                val retryAfterSec = invalidResponseCode?.headerFields?.entries
+                    ?.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+                    ?.value?.firstOrNull()?.trim()?.toIntOrNull()?.coerceIn(1, 60) ?: 5
 
                 _playerState.update {
                     it.copy(
@@ -501,6 +752,7 @@ class PlayerViewModel @Inject constructor(
                 retry503Job?.cancel()
                 retry503Job = viewModelScope.launch {
                     delay(retryAfterSec * 1000L)
+                    retry503Job = null
                     _playerState.update {
                         it.copy(
                             isTranscodingBusy = false,
@@ -531,6 +783,28 @@ class PlayerViewModel @Inject constructor(
             }
         }
 
+        // A Wi-Fi hiccup after ExoPlayer's own retries: reconnect where it stopped instead of ending on an error.
+        val isNetworkFailure = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+        if (isNetworkFailure && networkRetries < MAX_NETWORK_RETRIES) {
+            networkRetries++
+            _playerState.update { it.copy(isBuffering = true) }
+            retry503Job?.cancel()
+            retry503Job = viewModelScope.launch {
+                delay(NETWORK_RETRY_DELAY_MS * networkRetries)
+                retry503Job = null
+                setupPlayerInstance(
+                    episode = episode,
+                    resumePositionSeconds = _playerState.value.absolutePositionSeconds,
+                    audioTrackIndex = _playerState.value.selectedAudioTrackIndex,
+                    subtitleTrackIndex = _playerState.value.selectedSubtitleTrackIndex,
+                    forceH264 = hasAppliedCodecFallback
+                )
+            }
+            return
+        }
+
         val msg = when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
                 "Error de conexión con el servidor multimedia. Comprueba la red local."
@@ -540,6 +814,7 @@ class PlayerViewModel @Inject constructor(
                     401 -> "Tu sesión expiró. Vuelve a iniciar sesión para reproducir."
                     403 -> "Este perfil no puede reproducir esto ahora (contenido restringido o tiempo de pantalla agotado)."
                     404 -> "El archivo de video no fue encontrado en el servidor."
+                    409 -> "Procesa y envía este video desde la PC para reproducirlo."
                     416 -> "Rango de reproducción inválido."
                     // The server could not convert the file (ffmpeg missing, damaged file): it says so with a 500
                     500 -> "El servidor no pudo preparar este video. Puede que le falte ffmpeg o que el archivo esté dañado."
@@ -556,6 +831,7 @@ class PlayerViewModel @Inject constructor(
         progressTrackingJob?.cancel()
         progressTrackingJob = viewModelScope.launch {
             while (isActive) {
+                if (playbackRevoked) break
                 val p = player ?: break
                 // While a (re)started remux is loading, currentPosition still reflects the previous item;
                 // combining it with the new offset would produce bogus jumps (and bogus saves/syncs).
@@ -594,12 +870,12 @@ class PlayerViewModel @Inject constructor(
                     delay(500)
                     continue
                 }
-                // Only the host picks the episode: a guest's attempt would be refused and, with the
-                // break, stop this loop (no more progress updates or saves).
+                // Only the host picks the episode: guests follow the host's transition.
+                // Keep the tracker alive until confirmed transition, avoiding repeating skip immediately.
                 val picksEpisode = watchPartyRepository.activeSession.value?.isHost != false
-                if (picksEpisode && inOutro && userPreferences.autoSkipOutro && _playerState.value.nextEpisode != null) {
+                if (picksEpisode && inOutro && !outroAutoSkipped && userPreferences.autoSkipOutro && _playerState.value.nextEpisode != null) {
+                    outroAutoSkipped = true
                     playNextEpisode()
-                    break
                 }
 
                 _playerState.update {
@@ -623,7 +899,7 @@ class PlayerViewModel @Inject constructor(
                 // Host heartbeat: lets late joiners and drifting guests re-align without host action
                 val session = watchPartyRepository.activeSession.value
                 val nowMs = System.currentTimeMillis()
-                if (session != null && session.isHost && p.isPlaying && nowMs - lastHostHeartbeatAtMs >= HOST_HEARTBEAT_MS) {
+                if (!isChangingEpisode && session != null && session.isHost && p.isPlaying && nowMs - lastHostHeartbeatAtMs >= HOST_HEARTBEAT_MS) {
                     lastHostHeartbeatAtMs = nowMs
                     launch {
                         watchPartyRepository.syncPlayback(
@@ -648,12 +924,13 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun saveCurrentProgress() {
+        if (playbackRevoked || !hasLoadedStream || pendingSeekTarget != null) return
         val absPos = _playerState.value.absolutePositionSeconds
         val duration = _playerState.value.durationSeconds
         if (absPos > 2f) {
             lastSavedProgress = absPos
             viewModelScope.launch {
-                historyRepository.saveProgress(episodeId, absPos, duration)
+                historyRepository.saveProgress(progressIdentity, episodeId, absPos, duration)
             }
         }
     }
@@ -717,51 +994,34 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    private fun handlePartySync(sync: PartySyncEvent) {
-        val session = watchPartyRepository.activeSession.value ?: return
-        if (session.isHost) return
-
-        // Host moved to another episode: follow them instead of seeking inside the wrong file.
-        val hostEpisode = sync.episodeId
-        if (!hostEpisode.isNullOrBlank() && hostEpisode != episodeId) {
-            saveCurrentProgress()
-            _navigationEvents.tryEmit(hostEpisode)
-            return
-        }
-
-        val currentAbs = _playerState.value.absolutePositionSeconds
-        val isPlaying = _playerState.value.isPlaying
-        val nowMs = System.currentTimeMillis()
-
-        var decision = WatchPartySyncController.evaluateSync(
-            hostEvent = sync,
-            clientAbsolutePositionSeconds = currentAbs,
-            clientIsPlaying = isPlaying,
-            isClientHost = false,
-            nowMs = nowMs,
-            driftToleranceSeconds = if (currentStreamIsDirect) {
-                WatchPartySyncController.DRIFT_TOLERANCE_SECONDS
-            } else {
-                WatchPartySyncController.TRANSCODED_DRIFT_TOLERANCE_SECONDS
+    private fun schedulePendingPartySync(decision: SyncDecision, timestampMs: Long) {
+        pendingPartySyncDecision = decision
+        pendingPartySyncTimestampMs = timestampMs
+        pendingPartySyncJob?.cancel()
+        pendingPartySyncJob = viewModelScope.launch {
+            val nowMs = System.currentTimeMillis()
+            val remainingCooldown = (PARTY_SEEK_COOLDOWN_MS - (nowMs - lastPartySeekAtMs)).coerceAtLeast(0L)
+            if (remainingCooldown > 0L) {
+                delay(remainingCooldown)
             }
-        )
-
-        // Give a just-issued seek time to buffer before judging drift again (avoids seek storms).
-        val isSeek = decision.action == PartySyncAction.SEEK ||
-                decision.action == PartySyncAction.SEEK_AND_PLAY ||
-                decision.action == PartySyncAction.SEEK_AND_PAUSE
-        if (isSeek) {
-            if (nowMs - lastPartySeekAtMs < PARTY_SEEK_COOLDOWN_MS || _playerState.value.isBuffering) {
-                decision = when (decision.action) {
-                    PartySyncAction.SEEK_AND_PLAY -> SyncDecision(if (isPlaying) PartySyncAction.NONE else PartySyncAction.PLAY)
-                    PartySyncAction.SEEK_AND_PAUSE -> SyncDecision(if (isPlaying) PartySyncAction.PAUSE else PartySyncAction.NONE)
-                    else -> SyncDecision(PartySyncAction.NONE)
-                }
-            } else {
-                lastPartySeekAtMs = nowMs
+            while (_playerState.value.isBuffering) {
+                delay(100)
             }
+            applyPendingPartySync()
         }
+    }
 
+    private fun applyPendingPartySync() {
+        val decision = pendingPartySyncDecision ?: return
+        val timestampMs = pendingPartySyncTimestampMs
+        pendingPartySyncDecision = null
+        pendingPartySyncTimestampMs = 0L
+        pendingPartySyncJob?.cancel()
+        pendingPartySyncJob = null
+        executePartySyncDecision(decision, timestampMs)
+    }
+
+    private fun executePartySyncDecision(decision: SyncDecision, timestampMs: Long) {
         when (decision.action) {
             PartySyncAction.NONE -> {}
             PartySyncAction.SEEK -> {
@@ -782,6 +1042,87 @@ class PlayerViewModel @Inject constructor(
                 pause(fromPartySync = true)
             }
         }
+        val isSeek = decision.action == PartySyncAction.SEEK ||
+                decision.action == PartySyncAction.SEEK_AND_PLAY ||
+                decision.action == PartySyncAction.SEEK_AND_PAUSE
+        if (isSeek) {
+            lastPartySeekAtMs = System.currentTimeMillis()
+        }
+        if (timestampMs > lastAppliedSyncTimestampMs) {
+            lastAppliedSyncTimestampMs = timestampMs
+        }
+    }
+
+    private fun handlePartySync(sync: PartySyncEvent) {
+        val session = watchPartyRepository.activeSession.value ?: return
+
+        // Discard older states that have already been applied
+        if (WatchPartySyncController.shouldDiscardSync(sync.lastSyncTimestampMs, lastAppliedSyncTimestampMs)) {
+            return
+        }
+
+        if (session.isHost) {
+            val allowGuestControls = sync.allowGuestControls || session.room?.allowGuestControls == true
+            val shouldApply = WatchPartySyncController.shouldHostApplyGuestSync(
+                allowGuestControls = allowGuestControls,
+                lastSyncMember = sync.lastSyncMember,
+                ownMemberId = session.memberId,
+                incomingTimestampMs = sync.lastSyncTimestampMs,
+                lastAppliedTimestampMs = lastAppliedSyncTimestampMs
+            )
+            if (sync.lastSyncTimestampMs > lastReceivedSyncTimestampMs) {
+                lastReceivedSyncTimestampMs = sync.lastSyncTimestampMs
+            }
+            if (!shouldApply) return
+        } else {
+            if (sync.lastSyncTimestampMs > lastReceivedSyncTimestampMs) {
+                lastReceivedSyncTimestampMs = sync.lastSyncTimestampMs
+            }
+        }
+
+        // Host moved to another episode: follow them instead of seeking inside the wrong file.
+        val hostEpisode = sync.episodeId
+        if (!hostEpisode.isNullOrBlank() && hostEpisode != episodeId) {
+            saveCurrentProgress()
+            _navigationEvents.tryEmit(hostEpisode)
+            return
+        }
+
+        val currentAbs = _playerState.value.absolutePositionSeconds
+        val isPlaying = _playerState.value.isPlaying
+        val nowMs = System.currentTimeMillis()
+
+        val decision = WatchPartySyncController.evaluateSync(
+            hostEvent = sync,
+            clientAbsolutePositionSeconds = currentAbs,
+            clientIsPlaying = isPlaying,
+            isClientHost = false,
+            nowMs = nowMs,
+            driftToleranceSeconds = if (currentStreamIsDirect) {
+                WatchPartySyncController.DRIFT_TOLERANCE_SECONDS
+            } else {
+                WatchPartySyncController.TRANSCODED_DRIFT_TOLERANCE_SECONDS
+            }
+        )
+
+        // Give a just-issued seek time to buffer before judging drift again (avoids seek storms).
+        val isSeek = decision.action == PartySyncAction.SEEK ||
+                decision.action == PartySyncAction.SEEK_AND_PLAY ||
+                decision.action == PartySyncAction.SEEK_AND_PAUSE
+        if (isSeek) {
+            if (nowMs - lastPartySeekAtMs < PARTY_SEEK_COOLDOWN_MS || _playerState.value.isBuffering) {
+                if (decision.action == PartySyncAction.SEEK_AND_PAUSE && isPlaying) {
+                    pause(fromPartySync = true)
+                }
+                schedulePendingPartySync(decision, sync.lastSyncTimestampMs)
+                return
+            }
+        }
+
+        pendingPartySyncJob?.cancel()
+        pendingPartySyncJob = null
+        pendingPartySyncDecision = null
+        executePartySyncDecision(decision, sync.lastSyncTimestampMs)
     }
 
     fun play(fromPartySync: Boolean = false) {
@@ -807,10 +1148,11 @@ class PlayerViewModel @Inject constructor(
 
     /** Called when the app goes to the background: the periodic save can be up to 10 s behind. */
     fun onAppBackgrounded() {
+        if (playbackRevoked) return
         val absPos = _playerState.value.absolutePositionSeconds
         if (absPos > 2f) {
             lastSavedProgress = absPos
-            historyRepository.saveProgressDetached(episodeId, absPos, _playerState.value.durationSeconds)
+            historyRepository.saveProgressDetached(progressIdentity, episodeId, absPos, _playerState.value.durationSeconds)
         }
     }
 
@@ -844,9 +1186,12 @@ class PlayerViewModel @Inject constructor(
 
         // Must match what is actually loaded: after a codec fallback or audio switch the stream is a
         // remux even if the file itself could be direct-played, and seekTo() cannot move inside it.
-        if (currentStreamIsDirect) {
+        if (currentStreamIsDirect && remuxStartJob == null && pendingSeekJob == null) {
             player?.seekTo((targetSeconds * 1000).toLong())
         } else {
+            // Supersede the previous offset lookup before debouncing, so it cannot clear this target.
+            remuxStartJob?.cancel()
+            remuxStartJob = null
             // Several quick seeks (double taps, scrubbing) become a single stream restart.
             pendingSeekTarget = targetSeconds
             pendingSeekJob?.cancel()
@@ -875,6 +1220,7 @@ class PlayerViewModel @Inject constructor(
     fun selectAudioTrack(index: Int) {
         val ep = _playerState.value.episode ?: return
         val currentAbs = _playerState.value.absolutePositionSeconds
+        if (index !in ep.audioTracks.indices || index == _playerState.value.selectedAudioTrackIndex) return
         _playerState.update { it.copy(selectedAudioTrackIndex = index) }
 
         if (clientSelectsTracks) {
@@ -894,6 +1240,20 @@ class PlayerViewModel @Inject constructor(
 
     fun selectSubtitleTrack(index: Int) {
         val ep = _playerState.value.episode ?: return
+        val currentSubIndex = _playerState.value.selectedSubtitleTrackIndex
+
+        // If the track is already active, do not restart playback
+        if (index == currentSubIndex) return
+
+        // Bitmap tracks (PGS/VobSub) cannot be displayed: preserve current track and alert user
+        if (index >= 0 && index < ep.subtitleTracks.size) {
+            val track = ep.subtitleTracks[index]
+            if (track.isBitmap) {
+                _hudMessages.tryEmit("Subtítulos no compatibles")
+                return
+            }
+        }
+
         val currentAbs = _playerState.value.absolutePositionSeconds
         _playerState.update { it.copy(selectedSubtitleTrackIndex = index) }
 
@@ -927,6 +1287,10 @@ class PlayerViewModel @Inject constructor(
         val restore = speedBeforeTemporary2x ?: return
         speedBeforeTemporary2x = null
         setPlaybackSpeed(restore)
+    }
+
+    fun setFitMode(mode: VideoFitMode) {
+        _playerState.update { it.copy(videoFitMode = mode) }
     }
 
     fun toggleFitMode() {
@@ -1007,6 +1371,7 @@ class PlayerViewModel @Inject constructor(
 
     /** Switches to another episode of the show (episode panel, next episode, auto-advance). */
     fun playEpisode(targetEpisodeId: String) {
+        if (isChangingEpisode) return
         if (targetEpisodeId == episodeId) return
         val next = _playerState.value.showEpisodes.firstOrNull { it.id == targetEpisodeId }
             ?: _playerState.value.nextEpisode?.takeIf { it.id == targetEpisodeId }
@@ -1020,19 +1385,35 @@ class PlayerViewModel @Inject constructor(
         cancelNextEpisodeCountdown()
 
         if (session != null) {
-            // Not in viewModelScope: navigating to the next episode clears this ViewModel, and the announcement
-            // to the room must still go out.
-            watchPartyRepository.syncPlaybackDetached(
-                session = session,
-                currentTime = 0f,
-                isPlaying = true,
-                rate = 1f,
-                action = "change_episode",
-                episodeId = next.id
-            )
+            isChangingEpisode = true
+            viewModelScope.launch {
+                try {
+                    val syncResult = watchPartyRepository.syncPlayback(
+                        session = session,
+                        currentTime = 0f,
+                        isPlaying = true,
+                        rate = 1f,
+                        action = "change_episode",
+                        episodeId = next.id
+                    )
+                    if (syncResult.isSuccess) {
+                        _navigationEvents.tryEmit(next.id)
+                    } else {
+                        isChangingEpisode = false
+                        val errorMsg = syncResult.exceptionOrNull()?.message
+                            ?: "No se pudo sincronizar el cambio de episodio en la sala"
+                        _hudMessages.tryEmit(errorMsg)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    isChangingEpisode = false
+                    _hudMessages.tryEmit("No se pudo sincronizar el cambio de episodio en la sala: ${e.message ?: "error"}")
+                }
+            }
+        } else {
+            _navigationEvents.tryEmit(next.id)
         }
-
-        _navigationEvents.tryEmit(next.id)
     }
 
     fun createWatchParty(
@@ -1063,6 +1444,11 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun leaveWatchParty() {
+        pendingPartySyncJob?.cancel()
+        pendingPartySyncJob = null
+        pendingPartySyncDecision = null
+        lastAppliedSyncTimestampMs = 0L
+        lastReceivedSyncTimestampMs = 0L
         partyPlaybackContext.clear()
         viewModelScope.launch {
             val session = watchPartyRepository.activeSession.value ?: return@launch
@@ -1095,6 +1481,13 @@ class PlayerViewModel @Inject constructor(
         }
 
         saveCurrentProgress()
+        if (sleepTimer.onEpisodeEnded()) {
+            nextCountdownJob?.cancel()
+            upNextDismissed = true
+            _playerState.update { it.copy(upNextVisible = false, nextEpisodeCountdown = null, endScreenVisible = true) }
+            showControlsPermanently()
+            return
+        }
         val next = _playerState.value.nextEpisode
         if (next != null && canAutoAdvance() && !upNextDismissed) {
             playNextEpisode()
@@ -1107,15 +1500,18 @@ class PlayerViewModel @Inject constructor(
 
     /** End screen "Volver a ver". */
     fun replayEpisode() {
+        sleepTimer.clearAutoAdvanceBlock()
         upNextDismissed = false
         introAutoSkipped = false
         creditsAutoSkipped = false
+        outroAutoSkipped = false
         _playerState.update { it.copy(endScreenVisible = false) }
         seekToAbsolute(0f)
         play()
     }
 
     private fun canAutoAdvance(): Boolean {
+        if (sleepTimer.blocksAutoAdvance()) return false
         val session = watchPartyRepository.activeSession.value
         return userPreferences.autoPlayNext && (session == null || session.isHost)
     }
@@ -1152,7 +1548,9 @@ class PlayerViewModel @Inject constructor(
                 if (player?.isPlaying == true) seconds--
                 _playerState.update { it.copy(nextEpisodeCountdown = seconds) }
             }
-            playNextEpisode()
+            if (canAutoAdvance()) {
+                playNextEpisode()
+            }
         }
     }
 
@@ -1170,20 +1568,40 @@ class PlayerViewModel @Inject constructor(
     /** Re-prepares the stream where it failed (a plain seek does not leave the error state). */
     fun retryPlayback() {
         val ep = _playerState.value.episode
-        hasRetried503 = false
-        _playerState.update { it.copy(errorMessage = null, isTranscodingBusy = false, retryAfterSeconds = null) }
         if (ep == null) {
-            viewModelScope.launch { loadEpisodeAndInitPlayer() }
+            startPlayback()
             return
         }
-        setupPlayerInstance(
-            episode = ep,
-            resumePositionSeconds = _playerState.value.absolutePositionSeconds,
-            audioTrackIndex = _playerState.value.selectedAudioTrackIndex,
-            subtitleTrackIndex = _playerState.value.selectedSubtitleTrackIndex,
-            forceH264 = hasAppliedCodecFallback,
-            initialPlayWhenReady = true
+        hasRetried503 = false
+        networkRetries = 0
+        _playerState.update { it.copy(errorMessage = null, isTranscodingBusy = false, retryAfterSeconds = null) }
+
+        val session = watchPartyRepository.activeSession.value
+        val roomSync = watchPartyRepository.lastRoomSync()
+        val reconnectState = WatchPartySyncController.resolveReconnectState(
+            session = session,
+            roomSync = roomSync,
+            episodeId = episodeId,
+            fallbackPositionSeconds = _playerState.value.absolutePositionSeconds,
+            nowMs = System.currentTimeMillis()
         )
+        if (session != null && !session.isHost && roomSync != null) {
+            lastPartySync = roomSync
+        }
+
+        viewModelScope.launch {
+            val connected = player ?: awaitPlayer() ?: return@launch
+            if (isCleared || playbackRevoked) return@launch
+            player = connected
+            setupPlayerInstance(
+                episode = ep,
+                resumePositionSeconds = reconnectState.positionSeconds,
+                audioTrackIndex = _playerState.value.selectedAudioTrackIndex,
+                subtitleTrackIndex = _playerState.value.selectedSubtitleTrackIndex,
+                forceH264 = hasAppliedCodecFallback,
+                initialPlayWhenReady = reconnectState.playWhenReady
+            )
+        }
     }
 
     /** Keeps the controls up while the user is interacting with them (e.g. dragging the seek bar). */
@@ -1208,21 +1626,92 @@ class PlayerViewModel @Inject constructor(
         _playerState.update { it.copy(controlsVisible = true) }
     }
 
+    fun hideControls() {
+        autoHideControlsJob?.cancel()
+        _playerState.update { it.copy(controlsVisible = false) }
+    }
+
+    fun showControls() {
+        _playerState.update { it.copy(controlsVisible = true) }
+        if (_playerState.value.isPlaying) {
+            scheduleControlsAutoHide()
+        }
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        if (_playerState.value.isWatchPartyActive) return
+        val profileId = userPreferences.activeProfileId ?: ""
+        sleepTimer.setTimer(SleepTimerMode.Minutes(minutes), profileId)
+    }
+
+    fun setSleepTimerEndOfEpisode() {
+        if (_playerState.value.isWatchPartyActive) return
+        val profileId = userPreferences.activeProfileId ?: ""
+        sleepTimer.setTimer(SleepTimerMode.EndOfEpisode, profileId)
+        cancelNextEpisodeCountdown()
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimer.cancel()
+    }
+
+    private fun onSleepTimerExpired() {
+        player?.pause()
+        saveCurrentProgress()
+        cancelNextEpisodeCountdown()
+        upNextDismissed = true
+        _playerState.update {
+            it.copy(
+                playWhenReady = false,
+                upNextVisible = false,
+                nextEpisodeCountdown = null,
+                endScreenVisible = false
+            )
+        }
+        showControlsPermanently()
+    }
+
     fun getPlayer(): Player? = player
+
+    /**
+     * The next episode's screen claimed the shared player. Save this episode where it was last seen
+     * playing (tracked while this screen still owned the player) and stop listening: every later event
+     * and position belongs to the other episode.
+     */
+    private fun onPlaybackTakenOver() {
+        if (playbackRevoked) return
+        playbackRevoked = true
+        player?.removeListener(playerListener)
+        stopProgressTracker()
+        pendingSeekJob?.cancel()
+        remuxStartJob?.cancel()
+        nextCountdownJob?.cancel()
+        retry503Job?.cancel()
+        retry503Job = null
+        val frozen = pendingSeekTarget ?: _playerState.value.absolutePositionSeconds
+        if (frozen > 2f) {
+            historyRepository.saveProgressDetached(progressIdentity, episodeId, frozen, _playerState.value.durationSeconds)
+        }
+    }
 
     override fun onCleared() {
         isCleared = true
         // viewModelScope is already cancelled here, so the final save must run on a detached scope.
         val p = player
-        val finalPosition = if (p != null && p.playbackState == Player.STATE_READY) {
-            StreamResolver.calculateAbsolutePositionSeconds(_playerState.value.streamStartOffsetSeconds, p.currentPosition)
-        } else {
-            _playerState.value.absolutePositionSeconds
-        }
-        if (finalPosition > 2f) {
-            historyRepository.saveProgressDetached(episodeId, finalPosition, _playerState.value.durationSeconds)
+        if (!playbackRevoked && hasLoadedStream) {
+            val finalPosition = if (p != null && p.playbackState == Player.STATE_READY && pendingSeekTarget == null) {
+                StreamResolver.calculateAbsolutePositionSeconds(_playerState.value.streamStartOffsetSeconds, p.currentPosition)
+            } else {
+                pendingSeekTarget ?: _playerState.value.absolutePositionSeconds
+            }
+            if (finalPosition > 2f) {
+                historyRepository.saveProgressDetached(progressIdentity, episodeId, finalPosition, _playerState.value.durationSeconds)
+            }
         }
         stopProgressTracker()
+        pendingPartySyncJob?.cancel()
+        pendingPartySyncJob = null
+        pendingPartySyncDecision = null
         pendingSeekJob?.cancel()
         nextCountdownJob?.cancel()
         retry503Job?.cancel()
@@ -1243,6 +1732,15 @@ class PlayerViewModel @Inject constructor(
         const val REMUX_SEEK_DEBOUNCE_MS = 400L
         const val UP_NEXT_COUNTDOWN_SECONDS = 10
         const val END_GUARD_SECONDS = 30f
+        const val MAX_NETWORK_RETRIES = 3
+        const val REMUX_START_TIMEOUT_MS = 2_500L
+        const val NETWORK_RETRY_DELAY_MS = 1_500L
+
+        /** No raw file, but audio support is still asked of the device so the server converts what it must. */
+        val RemuxOnlyDecoders = object : VideoDecoderSupport {
+            override fun canDecode(codec: String, bitDepth: Int) = false
+            override fun canDecodeAudio(codec: String) = DeviceVideoDecoders.canDecodeAudio(codec)
+        }
         const val MAX_PARTY_MESSAGES = 150
     }
 }

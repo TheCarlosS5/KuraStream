@@ -6,9 +6,6 @@ import com.kurastream.app.core.model.*
 import com.kurastream.app.core.preferences.KuraPreferencesDataSource
 import com.kurastream.app.core.repository.CatalogRepository
 import com.kurastream.app.core.repository.HistoryRepository
-import com.kurastream.app.core.update.AppUpdate
-import com.kurastream.app.core.update.AppUpdateRepository
-import com.kurastream.app.core.update.UpdateDownload
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -17,20 +14,13 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/** The in-app update offer shown over the home screen. */
-sealed interface UpdateUiState {
-    data object None : UpdateUiState
-    data class Available(val update: AppUpdate) : UpdateUiState
-    data class Downloading(val update: AppUpdate, val percent: Int) : UpdateUiState
-    data class ReadyToInstall(val update: AppUpdate, val file: java.io.File) : UpdateUiState
-    data class Failed(val update: AppUpdate, val message: String) : UpdateUiState
-}
-
 data class HomeFeedData(
     val heroShow: Show? = null,
     /** Up to 5 billboard candidates for the hero carousel (first == heroShow). */
     val heroShows: List<Show> = emptyList(),
     val continueWatching: List<WatchHistoryItem> = emptyList(),
+    val becauseYouWatchedTitle: String? = null,
+    val becauseYouWatchedShows: List<Show> = emptyList(),
     val recentlyAdded: List<Show> = emptyList(),
     val animeList: List<Show> = emptyList(),
     val movieList: List<Show> = emptyList(),
@@ -44,13 +34,8 @@ data class HomeFeedData(
 class HomeViewModel @Inject constructor(
     private val catalogRepository: CatalogRepository,
     private val historyRepository: HistoryRepository,
-    private val preferencesDataSource: KuraPreferencesDataSource,
-    private val appUpdateRepository: AppUpdateRepository
+    private val preferencesDataSource: KuraPreferencesDataSource
 ) : ViewModel() {
-
-    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.None)
-    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
-    private var updateJob: Job? = null
 
     private val _uiState = MutableStateFlow<UiState<HomeFeedData>>(UiState.Loading)
     val uiState: StateFlow<UiState<HomeFeedData>> = _uiState.asStateFlow()
@@ -76,7 +61,8 @@ class HomeViewModel @Inject constructor(
 
     init {
         observePreferencesAndInitialize()
-        checkForUpdate()
+        // Progress recorded offline (or under this profile before switching away) goes out now.
+        viewModelScope.launch { historyRepository.flushPendingProgress() }
         // The profile's saved preferences (set on the web or on another phone) apply on this device too.
         viewModelScope.launch {
             historyRepository.getUserPreferences().onSuccess { server ->
@@ -96,42 +82,6 @@ class HomeViewModel @Inject constructor(
                 .collect { refreshContinueWatching() }
         }
     }
-
-    /** Asks the server once per launch whether a newer app is available. Debug builds are a different app id. */
-    private fun checkForUpdate() {
-        if (com.kurastream.app.BuildConfig.DEBUG) return
-        viewModelScope.launch {
-            val update = appUpdateRepository.checkForUpdate() ?: return@launch
-            if (_updateState.value is UpdateUiState.None) _updateState.value = UpdateUiState.Available(update)
-        }
-    }
-
-    fun startUpdateDownload() {
-        val update = when (val s = _updateState.value) {
-            is UpdateUiState.Available -> s.update
-            is UpdateUiState.Failed -> s.update
-            else -> return
-        }
-        updateJob?.cancel()
-        updateJob = viewModelScope.launch {
-            val baseUrl = preferencesDataSource.preferencesFlow.first().activeServerUrl.orEmpty()
-            _updateState.value = UpdateUiState.Downloading(update, 0)
-            appUpdateRepository.download(update, baseUrl).collect { event ->
-                _updateState.value = when (event) {
-                    is UpdateDownload.Progress -> UpdateUiState.Downloading(update, event.percent)
-                    is UpdateDownload.Ready -> UpdateUiState.ReadyToInstall(update, event.file)
-                    is UpdateDownload.Failed -> UpdateUiState.Failed(update, event.message)
-                }
-            }
-        }
-    }
-
-    fun dismissUpdate() {
-        updateJob?.cancel()
-        _updateState.value = UpdateUiState.None
-    }
-
-    fun installIntent(file: java.io.File) = appUpdateRepository.installIntent(file)
 
     fun loadNotifications() {
         viewModelScope.launch {
@@ -200,10 +150,10 @@ class HomeViewModel @Inject constructor(
             ) { shows, historyItems, fromServer, dismissed ->
                 // Offline (no server answer yet) the cached history stands in, with the same rules.
                 val rows = fromServer ?: ContinueWatchingRules.fromHistory(historyItems)
-                Pair(shows, rows.filterNot { "$profileId|${it.episodeId}" in dismissed })
-            }.collect { (shows, continueItems) ->
+                Triple(shows, rows.filterNot { "$profileId|${it.episodeId}" in dismissed }, historyItems)
+            }.collect { (shows, continueItems, historyItems) ->
                 if (shows.isNotEmpty() || continueItems.isNotEmpty()) {
-                    emitContent(shows, continueItems, serverUrl, isRefreshing = false)
+                    emitContent(shows, continueItems, historyItems, serverUrl, isRefreshing = false)
                 }
             }
         }
@@ -274,10 +224,12 @@ class HomeViewModel @Inject constructor(
             loadNotifications()
             val catalogResult = catalogRepository.refreshCatalog(serverId, username, profileId, isKids)
             var continueItems = emptyList<WatchHistoryItem>()
+            var historyItems = emptyList<WatchHistoryItem>()
             if (username.isNotBlank() && profileId.isNotBlank()) {
                 val histRes = historyRepository.refreshHistory(serverId, username, profileId)
                 loadServerContinue()
-                continueItems = serverContinue.value ?: ContinueWatchingRules.fromHistory(histRes.getOrDefault(emptyList()))
+                historyItems = histRes.getOrDefault(emptyList())
+                continueItems = serverContinue.value ?: ContinueWatchingRules.fromHistory(historyItems)
             }
             val dismissed = preferencesDataSource.dismissedContinueFlow.first()
             continueItems = continueItems.filterNot { "$profileId|${it.episodeId}" in dismissed }
@@ -287,7 +239,7 @@ class HomeViewModel @Inject constructor(
                 if (shows.isEmpty() && continueItems.isEmpty()) {
                     _uiState.value = UiState.Empty("No hay contenido disponible en el catálogo de este servidor")
                 } else {
-                    emitContent(shows, continueItems, currentServerUrl, isRefreshing = false)
+                    emitContent(shows, continueItems, historyItems, currentServerUrl, isRefreshing = false)
                 }
             } else if (_uiState.value !is UiState.Content) {
                 // If network failed and no cached data exists in UI state
@@ -320,6 +272,7 @@ class HomeViewModel @Inject constructor(
     private fun emitContent(
         shows: List<Show>,
         continueWatching: List<WatchHistoryItem>,
+        historyItems: List<WatchHistoryItem> = emptyList(),
         baseUrl: String,
         isRefreshing: Boolean
     ) {
@@ -330,11 +283,20 @@ class HomeViewModel @Inject constructor(
         val movies = shows.filter { it.mediaType.equals("movie", ignoreCase = true) }
         val recent = shows.sortedByDescending { it.year ?: 0 }
 
+        val recHistory = if (historyItems.isNotEmpty()) historyItems else continueWatching
+        val recommendation = BecauseYouWatchedRules.recommend(
+            shows = shows,
+            history = recHistory,
+            isKids = currentIsKids
+        )
+
         _uiState.value = UiState.Content(
             HomeFeedData(
                 heroShow = hero,
                 heroShows = heroes,
                 continueWatching = continueWatching,
+                becauseYouWatchedTitle = recommendation?.sourceShowTitle,
+                becauseYouWatchedShows = recommendation?.recommendations.orEmpty(),
                 recentlyAdded = recent,
                 animeList = anime,
                 movieList = movies,

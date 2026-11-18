@@ -23,29 +23,57 @@ class JobQueue {
         return md5($type . '|' . json_encode($payload));
     }
 
+    /**
+     * Advisory lock name scoped to both the configured database and the job key.
+     * Stays within MySQL/MariaDB 64-character named lock limit (prefix + 32-char md5).
+     */
+    public static function lockName(string $key): string {
+        $db = defined('DB_NAME') ? (string)DB_NAME : (string)(getenv('DB_NAME') ?: '');
+        return 'kura_job_' . md5($db . '|' . $key);
+    }
+
     /** @return array{id:int, existing:bool} */
     public static function enqueue(string $type, array $payload = [], ?string $createdBy = null, int $delaySeconds = 0): array {
         $db = self::db();
         $key = self::dedupeKey($type, $payload);
-        $stmt = $db->prepare("SELECT id FROM jobs WHERE dedupe_key = :k AND status IN ('queued', 'running') ORDER BY id LIMIT 1");
-        $stmt->execute(['k' => $key]);
-        $existing = $stmt->fetchColumn();
-        if ($existing) {
-            return ['id' => (int)$existing, 'existing' => true];
+        $lockName = self::lockName($key);
+        $lockAcquired = false;
+
+        try {
+            // Per-payload advisory lock serializes concurrent enqueues for the same payload without global blocking
+            $lockStmt = $db->prepare("SELECT GET_LOCK(:name, 15)");
+            $lockStmt->execute(['name' => $lockName]);
+            $lockAcquired = ((int)$lockStmt->fetchColumn() === 1);
+            if (!$lockAcquired) {
+                throw new RuntimeException("Could not acquire deduplication lock for job key: {$key}");
+            }
+
+            // LOCK IN SHARE MODE ensures visibility of the latest committed state across concurrent transactions
+            $stmt = $db->prepare("SELECT id FROM jobs WHERE dedupe_key = :k AND status IN ('queued', 'running') ORDER BY id LIMIT 1 LOCK IN SHARE MODE");
+            $stmt->execute(['k' => $key]);
+            $existing = $stmt->fetchColumn();
+            if ($existing) {
+                return ['id' => (int)$existing, 'existing' => true];
+            }
+
+            $now = time();
+            $db->prepare(
+                "INSERT INTO jobs (type, payload, dedupe_key, status, created_by, created_at, run_after)
+                 VALUES (:t, :p, :k, 'queued', :u, :c, :r)"
+            )->execute([
+                't' => $type,
+                'p' => json_encode($payload),
+                'k' => $key,
+                'u' => $createdBy,
+                'c' => $now,
+                'r' => $now + max(0, $delaySeconds),
+            ]);
+            return ['id' => (int)$db->lastInsertId(), 'existing' => false];
+        } finally {
+            if ($lockAcquired) {
+                $db->prepare("SELECT RELEASE_LOCK(:name)")->execute(['name' => $lockName]);
+            }
         }
-        $now = time();
-        $db->prepare(
-            "INSERT INTO jobs (type, payload, dedupe_key, status, created_by, created_at, run_after)
-             VALUES (:t, :p, :k, 'queued', :u, :c, :r)"
-        )->execute([
-            't' => $type,
-            'p' => json_encode($payload),
-            'k' => $key,
-            'u' => $createdBy,
-            'c' => $now,
-            'r' => $now + max(0, $delaySeconds),
-        ]);
-        return ['id' => (int)$db->lastInsertId(), 'existing' => false];
     }
 
     /** Claims the oldest runnable job for this worker, or null when there is none. */

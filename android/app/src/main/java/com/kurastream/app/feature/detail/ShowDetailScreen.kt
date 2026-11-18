@@ -102,6 +102,10 @@ fun ShowDetailScreen(
                     val synopsis = season?.synopsis?.ifBlank { null } ?: show.synopsis
                     val year = season?.year ?: show.year
                     val isAiring = season?.status?.equals("airing", ignoreCase = true) ?: show.isAiring
+                    val isUpcoming = (season?.status ?: show.status).equals("upcoming", ignoreCase = true)
+                    // A movie has one file: no seasons, no episode codes, a runtime instead of a status.
+                    val isMovie = show.mediaType.equals("movie", ignoreCase = true)
+                    val movieRuntime = if (isMovie) formatRuntime(detail.episodes.firstOrNull()?.duration ?: 0f) else ""
 
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
@@ -219,8 +223,15 @@ fun ShowDetailScreen(
                                     if (show.ageRating.isNotBlank()) {
                                         KuraBadge(text = show.ageRating)
                                     }
-                                    if (isAiring) {
+                                    if (isMovie) {
+                                        KuraBadge(text = stringResource(R.string.movie))
+                                        if (movieRuntime.isNotBlank()) {
+                                            KuraBadge(text = movieRuntime)
+                                        }
+                                    } else if (isAiring) {
                                         KuraBadge(text = stringResource(R.string.airing), isAccent = true)
+                                    } else if (isUpcoming) {
+                                        KuraBadge(text = stringResource(R.string.upcoming))
                                     } else {
                                         KuraBadge(text = stringResource(R.string.finished))
                                     }
@@ -282,11 +293,19 @@ fun ShowDetailScreen(
                                 Spacer(modifier = Modifier.height(KuraDimens.Space5))
 
                                 // Main Play CTA
-                                val resumeEp = uiState.resumeEpisode
+                                val resumeEp = uiState.resumeEpisode ?: if (isMovie) detail.episodes.firstOrNull() else null
                                 if (resumeEp != null) {
                                     val hasProgress = uiState.episodeProgressMap[resumeEp.id]?.let { it > 5f } == true
                                     val isCompleted = uiState.episodeCompletedMap[resumeEp.id] == true
-                                    val buttonText = if (hasProgress && !isCompleted) {
+                                    val progressSeconds = uiState.episodeProgressMap[resumeEp.id] ?: 0f
+                                    val buttonText = if (isMovie) {
+                                        val leftMinutes = ((resumeEp.duration - progressSeconds) / 60f).toInt().coerceAtLeast(1)
+                                        if (hasProgress && !isCompleted && resumeEp.duration > 0f) {
+                                            "Continuar · quedan $leftMinutes min"
+                                        } else {
+                                            stringResource(R.string.play_movie)
+                                        }
+                                    } else if (hasProgress && !isCompleted) {
                                         "Continuar T${resumeEp.seasonNumber}:E${resumeEp.episodeNumber}"
                                     } else {
                                         "Reproducir T${resumeEp.seasonNumber}:E${resumeEp.episodeNumber}"
@@ -308,7 +327,7 @@ fun ShowDetailScreen(
                         }
 
                         // Season Selector
-                        if (detail.seasons.size > 1) {
+                        if (detail.seasons.size > 1 && !isMovie) {
                             item {
                                 Spacer(modifier = Modifier.height(KuraDimens.Space6))
                                 Text(
@@ -364,7 +383,7 @@ fun ShowDetailScreen(
                         item {
                             Spacer(modifier = Modifier.height(KuraDimens.Space5))
                             Text(
-                                text = "Episodios",
+                                text = if (isMovie) stringResource(R.string.movie) else "Episodios",
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 color = KuraColors.TextMain,
@@ -383,10 +402,13 @@ fun ShowDetailScreen(
                                 thumbnailUrl = thumbUrl,
                                 progressSeconds = progress,
                                 isCompleted = isCompleted,
+                                isMovie = isMovie,
                                 onClick = { onNavigateToPlayer(ep.id) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = KuraDimens.Space4, vertical = KuraDimens.Space2)
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            HorizontalDivider(
+                                color = KuraColors.Border,
+                                modifier = Modifier.padding(horizontal = KuraDimens.Space4)
                             )
                         }
 
@@ -403,6 +425,22 @@ fun ShowDetailScreen(
                     }
                 }
             }
+
+            // The list scrolls under the status bar (edge-to-edge hero); this scrim keeps the
+            // clock and battery readable over episode text.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    // Raw status bar height: windowInsetsTopHeight() measured 0 here because an
+                    // outer screen already consumed the top inset.
+                    .height(WindowInsets.statusBars.asPaddingValues().calculateTopPadding())
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(KuraColors.Background.copy(alpha = 0.92f), KuraColors.Background.copy(alpha = 0.6f))
+                        )
+                    )
+            )
         }
     }
 }
@@ -492,7 +530,8 @@ private fun EpisodeListItem(
     progressSeconds: Float,
     isCompleted: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isMovie: Boolean = false
 ) {
     val durationText = remember(episode.duration) {
         val mins = (episode.duration / 60).toInt()
@@ -500,13 +539,11 @@ private fun EpisodeListItem(
         if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
     }
 
+    // A list row (the call site draws the hairline between rows), not a boxed card: same as the web.
     Row(
         modifier = modifier
-            .clip(KuraShapes.Card)
-            .background(KuraColors.Surface)
-            .border(1.dp, KuraColors.Border, KuraShapes.Card)
             .clickable(onClick = onClick)
-            .padding(KuraDimens.Space3),
+            .padding(horizontal = KuraDimens.Space4, vertical = KuraDimens.Space3),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // Thumbnail 16:9
@@ -566,7 +603,11 @@ private fun EpisodeListItem(
         // Episode Info
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "${episode.episodeNumber}. ${episode.title.ifBlank { "Episodio ${episode.episodeNumber}" }}",
+                text = if (isMovie) {
+                    stringResource(R.string.movie)
+                } else {
+                    "${episode.episodeNumber}. ${episode.title.ifBlank { "Episodio ${episode.episodeNumber}" }}"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 // Watched episodes step back so the next one stands out
                 color = if (isCompleted) KuraColors.TextSecondary else KuraColors.TextMain,
@@ -713,5 +754,18 @@ private fun SeasonPosterCard(
             color = KuraColors.TextMuted,
             maxLines = 1
         )
+    }
+}
+
+/** "1 h 45 min" / "24 min" for a movie runtime given in seconds; blank when unknown. */
+private fun formatRuntime(seconds: Float): String {
+    val totalMinutes = (seconds / 60f).toInt()
+    if (totalMinutes <= 0) return ""
+    val hours = totalMinutes / 60
+    val minutes = totalMinutes % 60
+    return when {
+        hours == 0 -> "$minutes min"
+        minutes == 0 -> "$hours h"
+        else -> "$hours h $minutes min"
     }
 }

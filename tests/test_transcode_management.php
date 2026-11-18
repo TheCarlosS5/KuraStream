@@ -11,6 +11,8 @@ require_once __DIR__ . '/../php_backend/controllers/PlayerController.php';
 require_once __DIR__ . '/../php_backend/services/FfmpegScanner.php';
 require_once __DIR__ . '/helpers/http_server.php';
 
+assert(str_ends_with(DB_NAME, '_test'), 'Must run against a _test database');
+
 echo "Running transcode management tests (bit depth, limits, session replacement, availability)...\n";
 
 function tm_rm(string $p): void {
@@ -21,25 +23,47 @@ function tm_rm(string $p): void {
 }
 /** Starts a PHP child that takes a transcode slot (like a streaming request would) and reports READY <pid-of-fake-ffmpeg>. */
 function tm_holder(string $key, string $fakeProcess, int $maxWorkers = 1, int $holdSeconds = 25): array {
+    $subCmd = PHP_OS_FAMILY === 'Windows'
+        ? '[PHP_BINARY, "-r", "sleep(' . $holdSeconds . ');"]'
+        : '["bash", "-c", ' . var_export($fakeProcess, true) . ']';
     $code = 'define("TESTING_MODE", true); require ' . var_export(__DIR__ . '/../php_backend/controllers/PlayerController.php', true) . ';'
         . 'TranscodeLimiter::$maxWorkers = ' . $maxWorkers . ';'
         . 'if (!TranscodeLimiter::acquireSlot(2, ' . var_export($key, true) . ')) { echo "NOSLOT\n"; exit(1); }'
-        . '$p = proc_open(["bash", "-c", ' . var_export($fakeProcess, true) . '], [1 => ["file", "/dev/null", "w"]], $pipes);'
+        . '$p = proc_open(' . $subCmd . ', [1 => ["file", ' . (PHP_OS_FAMILY === 'Windows' ? '"NUL"' : '"/dev/null"') . ', "w"]], $pipes);'
         . '$pid = proc_get_status($p)["pid"]; TranscodeLimiter::setProcessPid($pid, ' . var_export($key, true) . ');'
         . 'echo "READY $pid\n"; $end = time() + ' . $holdSeconds . ';'
         . 'while (time() < $end && proc_get_status($p)["running"]) usleep(25000);'   // the streaming loop ends when ffmpeg dies
         . '@proc_terminate($p, 9); TranscodeLimiter::releaseSlot(); echo "RELEASED\n";';
-    $proc = proc_open([PHP_BINARY, '-r', $code], [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, getenv());
+    $cmd = kura_php_command(['-r', $code]);
+    $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['file', (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null'), 'w']], $pipes, null, getenv());
     $line = fgets($pipes[1]);
     assert(preg_match('/^READY (\d+)/', (string)$line, $m) === 1, "slot holder failed to start: " . trim((string)$line));
     return [$proc, $pipes, (int)$m[1]];
 }
-function tm_alive(int $pid): bool { return $pid > 0 && file_exists("/proc/$pid") && !str_contains((string)@file_get_contents("/proc/$pid/stat"), ') Z'); }
+function tm_alive(int $pid): bool {
+    if ($pid <= 0) return false;
+    if (PHP_OS_FAMILY === 'Windows') {
+        $p = @proc_open('cmd.exe /c tasklist /FI "PID eq ' . (int)$pid . '" 2>NUL', [1 => ['pipe', 'w']], $pipes);
+        if (!is_resource($p)) return false;
+        $out = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        proc_close($p);
+        return str_contains($out, (string)$pid);
+    }
+    return file_exists("/proc/$pid") && !str_contains((string)@file_get_contents("/proc/$pid/stat"), ') Z');
+}
 function tm_stop(array $h): void {
     if (!is_resource($h[0])) { return; }   // already stopped
     @proc_terminate($h[0], 9);
     // the fake ffmpeg inherits the slot's lock file and outlives its parent: stop it too, or the slot stays taken
-    if (!empty($h[2]) && tm_alive($h[2])) { @posix_kill($h[2], 9); usleep(100000); }
+    if (!empty($h[2]) && tm_alive($h[2])) {
+        if (function_exists('posix_kill')) {
+            @posix_kill($h[2], 9);
+        } elseif (PHP_OS_FAMILY === 'Windows') {
+            @exec('taskkill /F /PID ' . (int)$h[2] . ' 2>NUL');
+        }
+        usleep(100000);
+    }
     if (is_resource($h[1][1])) { @fclose($h[1][1]); }
     @proc_close($h[0]);
 }
@@ -60,7 +84,8 @@ try {
     // 2. Real files: 8-bit plays directly, Hi10P is sent to ffmpeg; the answer is stored for next time
     $mk = function (string $name, string $pixFmt, string $extra = '') use ($lib) {
         $out = "$lib/Anime/tm/$name.mp4";
-        exec(sprintf('ffmpeg -y -v error -f lavfi -i testsrc=duration=1:size=64x64:rate=5 -c:v libx264 %s -pix_fmt %s %s 2>&1', $extra, $pixFmt, escapeshellarg($out)), $o, $rc);
+        $ffmpeg = FfmpegScanner::ffmpegBin();
+        exec(sprintf('%s -y -v error -f lavfi -i testsrc=duration=1:size=64x64:rate=5 -c:v libx264 %s -pix_fmt %s %s 2>&1', $ffmpeg, $extra, $pixFmt, escapeshellarg($out)), $o, $rc);
         return $rc === 0 && is_file($out) ? $out : null;
     };
     $f8 = $mk('eight', 'yuv420p');
@@ -89,8 +114,20 @@ try {
 
     // 3. Worker limit follows TRANSCODE_MAX_WORKERS, else half the cores
     $maxFor = function (?string $env) {
-        $cmd = ($env !== null ? "TRANSCODE_MAX_WORKERS=$env " : 'env -u TRANSCODE_MAX_WORKERS ') . escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg('define("TESTING_MODE", true); require ' . var_export(__DIR__ . '/../php_backend/controllers/PlayerController.php', true) . '; echo TranscodeLimiter::maxWorkers();');
-        return (int)shell_exec($cmd);
+        $code = 'define("TESTING_MODE", true); require ' . var_export(__DIR__ . '/../php_backend/controllers/PlayerController.php', true) . '; echo TranscodeLimiter::maxWorkers();';
+        $cmd = kura_php_command(['-r', $code]);
+        $childEnv = getenv();
+        if ($env !== null) {
+            $childEnv['TRANSCODE_MAX_WORKERS'] = $env;
+        } else {
+            unset($childEnv['TRANSCODE_MAX_WORKERS']);
+        }
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['file', (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null'), 'w']], $pipes, null, $childEnv);
+        if (!is_resource($proc)) return 0;
+        $out = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        proc_close($proc);
+        return (int)trim($out);
     };
     assert($maxFor('3') === 3, 'TRANSCODE_MAX_WORKERS=3 gives 3 workers');
     $auto = $maxFor(null);
@@ -98,35 +135,41 @@ try {
     echo "✓ Worker limit is configurable (auto = $auto here) OK\n";
 
     // 4. A new stream of the same session replaces the old ffmpeg; others and non-ffmpeg processes are left alone
-    TranscodeLimiter::$maxWorkers = 1;
-    TranscodeLimiter::resetAllSlots();
-    $key = "$ep8|s:AAAA1111";
-    $holders[] = $a = tm_holder($key, 'exec -a ffmpeg sleep 60');
-    assert(tm_alive($a[2]), 'the fake ffmpeg of stream A is running');
-    assert(TranscodeLimiter::acquireSlot(0, "$ep8|s:ZZZZ9999") === false, 'a different session must wait when every slot is busy');
-    assert(tm_alive($a[2]), 'and must not stop the other stream');
-    $t0 = microtime(true);
-    assert(TranscodeLimiter::acquireSlot(3, $key) === true, 'a new stream of the SAME session takes over the slot (a seek)');
-    $took = microtime(true) - $t0;
-    assert($took < 2.5, sprintf('takeover is quick (%.2fs)', $took));
-    assert(!tm_alive($a[2]), 'the previous ffmpeg of that session was stopped');
-    TranscodeLimiter::releaseSlot();
-    tm_stop($a);
+    if (PHP_OS_FAMILY === 'Windows') {
+        echo "  (skipped same-session process takeover checks: requires Linux /proc and POSIX process management)\n";
+    } else {
+        TranscodeLimiter::$maxWorkers = 1;
+        TranscodeLimiter::resetAllSlots();
+        $key = "$ep8|s:AAAA1111";
+        $holders[] = $a = tm_holder($key, 'exec -a ffmpeg sleep 60');
+        assert(tm_alive($a[2]), 'the fake ffmpeg of stream A is running');
+        assert(TranscodeLimiter::acquireSlot(0, "$ep8|s:ZZZZ9999") === false, 'a different session must wait when every slot is busy');
+        assert(tm_alive($a[2]), 'and must not stop the other stream');
+        $t0 = microtime(true);
+        assert(TranscodeLimiter::acquireSlot(3, $key) === true, 'a new stream of the SAME session takes over the slot (a seek)');
+        $took = microtime(true) - $t0;
+        assert($took < 2.5, sprintf('takeover is quick (%.2fs)', $took));
+        assert(!tm_alive($a[2]), 'the previous ffmpeg of that session was stopped');
+        TranscodeLimiter::releaseSlot();
+        tm_stop($a);
 
-    $holders[] = $b = tm_holder("$ep8|s:BBBB2222", 'exec -a notmpeg sleep 60');
-    assert(TranscodeLimiter::acquireSlot(1, "$ep8|s:BBBB2222") === false, 'a slot whose process is not an ffmpeg is never signalled (pid reuse guard)');
-    assert(tm_alive($b[2]), 'the unrelated process survives');
-    tm_stop($b);
-    posix_kill($b[2], 9);
-    TranscodeLimiter::resetAllSlots();
-    echo "✓ Same-session takeover stops the old ffmpeg; nothing else is touched OK\n";
+        $holders[] = $b = tm_holder("$ep8|s:BBBB2222", 'exec -a notmpeg sleep 60');
+        assert(TranscodeLimiter::acquireSlot(1, "$ep8|s:BBBB2222") === false, 'a slot whose process is not an ffmpeg is never signalled (pid reuse guard)');
+        assert(tm_alive($b[2]), 'the unrelated process survives');
+        tm_stop($b);
+        if (function_exists('posix_kill')) {
+            @posix_kill($b[2], 9);
+        }
+        TranscodeLimiter::resetAllSlots();
+        echo "✓ Same-session takeover stops the old ffmpeg; nothing else is touched OK\n";
+    }
 
     // 5. Availability endpoint through the real router, with every slot taken
     $user = "tm_user_$suffix";
     DbHelper::registerUser($user, 'a_long_password_1', 'user');
     $profile = DbHelper::getUserProfiles($user)[0];
     $token = AuthMiddleware::createToken(['username' => $user, 'role' => 'user', 'profile_id' => $profile['id'], 'profile_name' => $profile['name'], 'is_kids' => false, 'exp' => time() + 3600]);
-    [$server, $port] = kura_start_server(['MEDIA_LIBRARY_PATH' => $lib, 'TRANSCODE_MAX_WORKERS' => '1']);
+    [$server, $port] = kura_start_server(['MEDIA_LIBRARY_PATH' => $lib, 'TRANSCODE_MAX_WORKERS' => '1', 'DB_NAME' => DB_NAME]);
     [$code] = kura_http($port, 'GET', "/api/stream/$ep8/availability");
     assert($code === 401, "availability needs a session (got $code)");
     [$code, , $json] = kura_http($port, 'GET', "/api/stream/$ep8/availability", null, $token);
@@ -142,16 +185,21 @@ try {
     [$code, $h] = kura_http($port, 'GET', "/api/stream/$ep8?start=30", null, $token);
     assert($code === 503 && isset($h['retry-after']) && ($h['x-transcode-busy'] ?? '') === '1/1', "the stream answers 503 with Retry-After and X-Transcode-Busy (got $code)");
     // the same viewer's own seek is not "busy": it will take over the slot of the stream it replaces
-    $sid = 'AAAA1111';
-    tm_stop($c);   // free the other slot holder so only $own occupies the single slot
-    usleep(300000);
-    $own = tm_holder("$ep8|s:$sid", 'exec -a ffmpeg sleep 60', 1);
-    $holders[] = $own;
-    [, , $json] = kura_http($port, 'GET', "/api/stream/$ep8/availability?start=30&session=$sid", null, $token);
-    assert($json['busy'] === false, 'a viewer replacing their own stream is never told the server is busy');
-    [, , $json] = kura_http($port, 'GET', "/api/stream/$ep8/availability?start=30&session=ZZZZ9999", null, $token);
-    assert($json['busy'] === true, 'another viewer is');
-    tm_stop($own);
+    if (PHP_OS_FAMILY === 'Windows') {
+        tm_stop($c);
+        echo "  (skipped same-session seek takeover on availability: requires Linux /proc and POSIX file lock sharing)\n";
+    } else {
+        $sid = 'AAAA1111';
+        tm_stop($c);   // free the other slot holder so only $own occupies the single slot
+        usleep(300000);
+        $own = tm_holder("$ep8|s:$sid", 'exec -a ffmpeg sleep 60', 1);
+        $holders[] = $own;
+        [, , $json] = kura_http($port, 'GET', "/api/stream/$ep8/availability?start=30&session=$sid", null, $token);
+        assert($json['busy'] === false, 'a viewer replacing their own stream is never told the server is busy');
+        [, , $json] = kura_http($port, 'GET', "/api/stream/$ep8/availability?start=30&session=ZZZZ9999", null, $token);
+        assert($json['busy'] === true, 'another viewer is');
+        tm_stop($own);
+    }
     echo "✓ Availability endpoint and 503 hints OK\n";
 } finally {
     kura_stop_server($server);

@@ -44,6 +44,14 @@ if (!str_contains($dockerfile, '--chown=kurastream:kurastream')) {
 }
 echo "    -> Dockerfile non-root configuration OK\n";
 
+// Published fixes: https://nginx.org/en/security_advisories.html
+$nginxDockerfile = file_get_contents(__DIR__ . '/../docker/nginx.Dockerfile');
+if (!preg_match('/^FROM nginx:(\d+\.\d+\.\d+)-alpine\b/m', $nginxDockerfile, $nginxTag)
+    || version_compare($nginxTag[1], '1.30.6', '<')
+    || (str_starts_with($nginxTag[1], '1.31.') && version_compare($nginxTag[1], '1.31.7', '<'))) {
+    $errors[] = 'nginx image must include the published security fixes (stable 1.30.6+ or mainline 1.31.7+)';
+}
+
 // 3. Test .dockerignore
 echo "  [3/4] Testing .dockerignore presence and exclusions...\n";
 $dockerignorePath = __DIR__ . '/../.dockerignore';
@@ -53,6 +61,19 @@ if (!file_exists($dockerignorePath)) {
     $diContent = file_get_contents($dockerignorePath);
     if (!str_contains($diContent, '.git') || !str_contains($diContent, 'library/') || !str_contains($diContent, '.env')) {
         $errors[] = ".dockerignore missing critical exclusions (.git, library/, .env)";
+    }
+
+    // Verify explicit exclusion of root deployment helper as a complete active pattern
+    $diLines = array_map('trim', explode("\n", $diContent));
+    $hasDeployRemotePattern = false;
+    foreach ($diLines as $line) {
+        if ($line === 'deploy_remote.py' || $line === '/deploy_remote.py') {
+            $hasDeployRemotePattern = true;
+            break;
+        }
+    }
+    if (!$hasDeployRemotePattern) {
+        $errors[] = ".dockerignore missing explicit pattern exclusion for root deployment helper (deploy_remote.py)";
     }
 }
 echo "    -> .dockerignore exclusions OK\n";
@@ -94,7 +115,7 @@ echo "  [5/5] Testing Service Worker Cache Versioning and Activation Cleanup...\
 $swContent = file_get_contents(__DIR__ . '/../frontend/sw.js');
 $indexHtml = file_get_contents(__DIR__ . '/../frontend/index.html');
 
-$expectedVersion = '2026.10.05-security';
+$expectedVersion = '2026.11.17-station-playback';
 $expectedCacheName = "kurastream-{$expectedVersion}";
 
 if (!str_contains($swContent, $expectedCacheName)) {

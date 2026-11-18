@@ -61,6 +61,11 @@ test.describe('KuraStream PWA and Service Worker Suite', () => {
       await page.goto('/', { waitUntil: 'domcontentloaded' });
       const content = await page.content();
       expect(content).toContain('KuraStream');
+      const playerExport = await page.evaluate(async () => {
+        const source = Array.from(document.scripts).find(script => /\/player\.js(?:\?|$)/.test(script.src))?.src || '/player.js';
+        return typeof (await import(source)).initPlayer;
+      });
+      expect(playerExport).toBe('function');
     } finally {
       await context.setOffline(false);
     }
@@ -73,7 +78,7 @@ test.describe('KuraStream PWA and Service Worker Suite', () => {
       if (!('caches' in window)) return { skipped: true };
 
       const oldCacheName = 'kurastream-2026.09.25-modern-platform';
-      const currentCacheName = 'kurastream-2026.10.05-security';
+      const currentCacheName = 'kurastream-2026.11.17-station-playback-v1';
 
       // Seed an old stale cache
       const oldCache = await caches.open(oldCacheName);

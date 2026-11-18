@@ -30,8 +30,82 @@ if (empty($opts['state']) || empty($opts['out'])) {
     fwrite(STDERR, "Uso: audio_intros_local.php --state=state.json --out=updates.json [--library=DIR] [--show=ID] [--force] [--no-aniskip] [--no-audio]\n");
     exit(1);
 }
-$state = json_decode((string)file_get_contents($opts['state']), true);
-$remoteLib = rtrim(str_replace('\\', '/', (string)($state['library_dir'] ?? '')), '/') . '/';
+
+$statePath = is_array($opts['state']) ? (string)end($opts['state']) : (string)$opts['state'];
+$outPath = is_array($opts['out']) ? (string)end($opts['out']) : (string)$opts['out'];
+
+if (!is_file($statePath) || !is_readable($statePath)) {
+    fwrite(STDERR, "Archivo de estado no encontrado o no legible: {$statePath}\n");
+    exit(1);
+}
+
+$rawState = @file_get_contents($statePath);
+if ($rawState === false) {
+    fwrite(STDERR, "Error al leer el archivo de estado: {$statePath}\n");
+    exit(1);
+}
+
+$state = json_decode($rawState, true);
+if (!is_array($state) || json_last_error() !== JSON_ERROR_NONE) {
+    fwrite(STDERR, "Estado JSON inválido o malformado: {$statePath}\n");
+    exit(1);
+}
+
+if (!isset($state['library_dir']) || !is_string($state['library_dir'])
+    || !isset($state['episodes']) || !is_array($state['episodes'])
+    || !isset($state['seasons']) || !is_array($state['seasons'])
+    || !isset($state['shows']) || !is_array($state['shows'])
+) {
+    fwrite(STDERR, "Estructura de estado inválida: se requiere library_dir (string) y episodes, seasons, shows (arrays)\n");
+    exit(1);
+}
+
+$isWindows = PHP_OS_FAMILY === 'Windows';
+$stateReal = realpath($statePath);
+$outReal = realpath($outPath);
+$pathsMatch = false;
+
+if ($outReal !== false && $stateReal !== false) {
+    $pathsMatch = $isWindows ? (strcasecmp($outReal, $stateReal) === 0) : ($outReal === $stateReal);
+} else {
+    $outParent = dirname($outPath);
+    $outParentReal = realpath($outParent);
+    $stateParentReal = $stateReal !== false ? dirname($stateReal) : realpath(dirname($statePath));
+    if ($outParentReal !== false && $stateParentReal !== false) {
+        $parentMatch = $isWindows ? (strcasecmp($outParentReal, $stateParentReal) === 0) : ($outParentReal === $stateParentReal);
+        $baseMatch = $isWindows ? (strcasecmp(basename($outPath), basename($statePath)) === 0) : (basename($outPath) === basename($statePath));
+        $pathsMatch = $parentMatch && $baseMatch;
+    }
+}
+
+if ($pathsMatch) {
+    fwrite(STDERR, "La ruta de salida no puede ser igual al archivo de estado\n");
+    exit(1);
+}
+
+$outBase = basename($outPath);
+if ($outBase === '' || $outBase === '.' || $outBase === '..') {
+    fwrite(STDERR, "Ruta de salida inválida: {$outPath}\n");
+    exit(1);
+}
+
+if (is_dir($outPath)) {
+    fwrite(STDERR, "La ruta de salida no puede ser un directorio: {$outPath}\n");
+    exit(1);
+}
+
+$outParentDir = dirname($outPath);
+if (!is_dir($outParentDir)) {
+    fwrite(STDERR, "El directorio de salida no existe: {$outParentDir}\n");
+    exit(1);
+}
+
+if (!is_writable($outParentDir)) {
+    fwrite(STDERR, "El directorio de salida no tiene permisos de escritura: {$outParentDir}\n");
+    exit(1);
+}
+
+$remoteLib = rtrim(str_replace('\\', '/', (string)$state['library_dir']), '/') . '/';
 $localLib = rtrim(str_replace('\\', '/', (string)($opts['library'] ?? LIBRARY_DIR)), '/') . '/';
 $fields = ['id', 'show_id', 'season_number', 'episode_number', 'duration', 'filepath', 'intro_start', 'intro_end',
     'outro_start', 'outro_end', 'intro_source', 'intro_checked_at', 'outro_source', 'outro_checked_at'];
@@ -57,7 +131,9 @@ Database::setConnection($pdo);
 
 $snapshot = function () use ($pdo): array {
     $rows = [];
-    foreach ($pdo->query('SELECT id, intro_start, intro_end, intro_source, outro_start, outro_end, outro_source FROM episodes') as $row) $rows[$row['id']] = $row;
+    foreach ($pdo->query('SELECT id, intro_start, intro_end, intro_source, intro_checked_at, outro_start, outro_end, outro_source, outro_checked_at FROM episodes') as $row) {
+        $rows[$row['id']] = $row;
+    }
     return $rows;
 };
 $before = $snapshot();
@@ -110,13 +186,90 @@ $updates = [];
 foreach ($after as $id => $row) {
     $old = $before[$id];
     $u = ['id' => $id];
-    if ($old['intro_source'] !== $row['intro_source'] || $old['intro_start'] != $row['intro_start'] || $old['intro_end'] != $row['intro_end']) {
-        $u += ['intro_start' => $num($row['intro_start']), 'intro_end' => $num($row['intro_end']), 'intro_source' => $row['intro_source']];
+    $introChanged = ($old['intro_source'] !== $row['intro_source'])
+        || ((string)$old['intro_start'] !== (string)$row['intro_start'])
+        || ((string)$old['intro_end'] !== (string)$row['intro_end'])
+        || ($old['intro_checked_at'] !== $row['intro_checked_at']);
+    if ($introChanged && $row['intro_source'] !== null) {
+        $u += [
+            'intro_source' => $row['intro_source'],
+            'intro_start' => $num($row['intro_start']),
+            'intro_end' => $num($row['intro_end']),
+        ];
     }
-    if ($old['outro_source'] !== $row['outro_source'] || $old['outro_start'] != $row['outro_start'] || $old['outro_end'] != $row['outro_end']) {
-        $u += ['outro_start' => $num($row['outro_start']), 'outro_end' => $num($row['outro_end']), 'outro_source' => $row['outro_source']];
+    $outroChanged = ($old['outro_source'] !== $row['outro_source'])
+        || ((string)$old['outro_start'] !== (string)$row['outro_start'])
+        || ((string)$old['outro_end'] !== (string)$row['outro_end'])
+        || ($old['outro_checked_at'] !== $row['outro_checked_at']);
+    if ($outroChanged && $row['outro_source'] !== null) {
+        $u += [
+            'outro_source' => $row['outro_source'],
+            'outro_start' => $num($row['outro_start']),
+            'outro_end' => $num($row['outro_end']),
+        ];
     }
-    if (count($u) > 1) $updates[] = $u;
+    if (count($u) > 1) {
+        $updates[] = $u;
+    }
 }
-file_put_contents($opts['out'], json_encode($updates));
-echo count($updates) . " cambios escritos en {$opts['out']}\n";
+$json = json_encode($updates, JSON_UNESCAPED_SLASHES);
+if ($json === false || json_last_error() !== JSON_ERROR_NONE) {
+    fwrite(STDERR, "Error al codificar el resultado en JSON\n");
+    exit(1);
+}
+
+$tempName = '.' . basename($outPath) . '.tmp.' . bin2hex(random_bytes(8));
+$tempPath = $outParentDir . DIRECTORY_SEPARATOR . $tempName;
+
+$tempToCleanup = null;
+register_shutdown_function(function () use (&$tempToCleanup) {
+    if ($tempToCleanup !== null && is_file($tempToCleanup)) {
+        @unlink($tempToCleanup);
+    }
+});
+
+$fh = @fopen($tempPath, 'xb');
+if ($fh === false) {
+    fwrite(STDERR, "No se pudo crear el archivo temporal de salida: {$tempPath}\n");
+    exit(1);
+}
+$tempToCleanup = $tempPath;
+
+$written = 0;
+$length = strlen($json);
+$writeFailed = false;
+while ($written < $length) {
+    $bytes = @fwrite($fh, substr($json, $written));
+    if ($bytes === false || $bytes <= 0) {
+        $writeFailed = true;
+        break;
+    }
+    $written += $bytes;
+}
+
+$flushOk = @fflush($fh);
+$closeOk = @fclose($fh);
+
+if ($writeFailed || $written !== $length || !$flushOk || !$closeOk) {
+    $toDelete = $tempToCleanup;
+    $tempToCleanup = null;
+    if ($toDelete !== null && is_file($toDelete)) {
+        @unlink($toDelete);
+    }
+    fwrite(STDERR, "Error al escribir los datos en el archivo temporal: {$tempPath}\n");
+    exit(1);
+}
+
+$published = @rename($tempPath, $outPath);
+if (!$published) {
+    $toDelete = $tempToCleanup;
+    $tempToCleanup = null;
+    if ($toDelete !== null && is_file($toDelete)) {
+        @unlink($toDelete);
+    }
+    fwrite(STDERR, "Error al publicar el archivo de salida en {$outPath}\n");
+    exit(1);
+}
+
+$tempToCleanup = null;
+echo count($updates) . " cambios escritos en {$outPath}\n";

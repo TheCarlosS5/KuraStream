@@ -202,10 +202,22 @@ class ShowController {
             jsonError('show_id requerido', 400);
         }
 
+        $show = DbHelper::getShow($showId);
+        if (!$show) {
+            $show = DbHelper::findShowByFolderOrTitle($showId, $showId);
+        }
+        if (!$show) {
+            jsonError('Show no encontrado', 404);
+        }
+
+        if (self::isRestrictedForActiveProfile($show)) {
+            jsonError('Contenido restringido por el perfil activo', 403);
+        }
+
         // The viewer is optional (guests read comments too); it only decides which ones show a delete button
         $viewer = AuthMiddleware::sessionPayload(AuthMiddleware::getBearerToken());
         $comments = DbHelper::getComments(
-            $showId,
+            $show['id'],
             $viewer['username'] ?? null,
             ($viewer['role'] ?? '') === 'admin'
         );
@@ -254,17 +266,24 @@ class ShowController {
 
         $show = DbHelper::getShow($showId);
         if (!$show) {
+            $show = DbHelper::findShowByFolderOrTitle($showId, $showId);
+        }
+        if (!$show) {
             jsonError('Show no encontrado', 404);
+        }
+
+        if (self::isRestrictedForActiveProfile($show)) {
+            jsonError('Contenido restringido por el perfil activo', 403);
         }
 
         if (!empty($episodeId)) {
             $ep = DbHelper::getEpisode($episodeId);
-            if (!$ep || $ep['show_id'] !== $showId) {
+            if (!$ep || ($ep['show_id'] !== $showId && $ep['show_id'] !== $show['id'])) {
                 jsonError('Episodio no encontrado para este show', 404);
             }
         }
 
-        $comment = DbHelper::addComment($showId, $username, $profile, $content, $episodeId);
+        $comment = DbHelper::addComment($show['id'], $username, $profile, $content, $episodeId);
         jsonResponse(['success' => true, 'comment' => $comment]);
     }
 

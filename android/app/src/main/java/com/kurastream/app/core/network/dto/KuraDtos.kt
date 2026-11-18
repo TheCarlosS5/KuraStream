@@ -11,6 +11,15 @@ data class BaseResponseDto(
 )
 
 @Serializable
+data class StreamAvailabilityDto(
+    val success: Boolean = true,
+    val mode: String = "",
+    @SerialName("start_exact") val startExact: Boolean = false,
+    @SerialName("start_keyframe") val startKeyframe: Float? = null,
+    @SerialName("start_request") val startRequest: Float? = null
+)
+
+@Serializable
 data class ServerHealthDto(
     val success: Boolean = true,
     val status: String = "unknown",
@@ -431,7 +440,8 @@ data class PartyRoomDto(
     @SerialName("is_public") val isPublic: Boolean = false,
     @SerialName("allow_guest_controls") val allowGuestControls: Boolean = false,
     @SerialName("participants_count") val memberCount: Int = 1,
-    @SerialName("last_sync_timestamp") val lastSyncTimestamp: Long? = 0L
+    @SerialName("last_sync_timestamp") val lastSyncTimestamp: Long? = 0L,
+    @SerialName("last_sync_member") val lastSyncMember: String? = null
 )
 
 @Serializable

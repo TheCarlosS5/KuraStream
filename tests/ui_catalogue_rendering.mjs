@@ -5,8 +5,16 @@ import vm from 'node:vm';
 // Evaluate the real renderers without starting the app or making API requests.
 const source = fs.readFileSync(new URL('../frontend/js/main.js', import.meta.url), 'utf8');
 assert.ok(!/setProperty\('--accent-(?:color|hover|glow)'/.test(source), 'Artwork must not override semantic action colors');
-const names = ['escapeHtml', 'escapeHtmlAttribute', 'genreLabel', 'showGenreList', 'calendarCardMeta', 'catalogueImageUrl', 'setupCatalogueActions', 'renderBillboardHero', 'renderContinueWatching', 'createShowCardHTML', 'renderEpisodeList', 'showEpisodeDetails', 'loadShowDetails', 'loadCatalog', 'renderLoadErrorState', 'renderMyListView', 'renderHistoryView', 'renderStatsView', 'loadPopularSidebar', 'calendarItems', 'calendarTime', 'renderCalendarDay', 'openRandomAnimeModal'];
-const context = vm.createContext({ URL, console });
+const names = ['handleArtworkError', 'cssUrl', 'applyDynamicBackgrounds', 'escapeHtml', 'escapeHtmlAttribute', 'genreLabel', 'showGenreList', 'calendarCardMeta', 'catalogueImageUrl', 'setupCatalogueActions', 'renderBillboardHero', 'renderContinueWatching', 'createShowCardHTML', 'renderCardSkeletonGrid', 'isUntranslatedEnglishSynopsis', 'formatRuntime', 'episodeListOptions', 'renderEpisodeList', 'showEpisodeDetails', 'loadShowDetails', 'loadCatalog', 'renderLoadErrorState', 'renderMyListView', 'renderHistoryView', 'renderStatsView', 'loadPopularSidebar', 'calendarItems', 'calendarTime', 'renderCalendarDay', 'openRandomAnimeModal'];
+const loggedErrors = [];
+const trackedConsole = {
+  ...console,
+  error(...args) {
+    loggedErrors.push(args.map(a => (a instanceof Error ? a.stack || a.message : String(a))).join(' '));
+    console.error(...args);
+  }
+};
+const context = vm.createContext({ URL, console: trackedConsole, AuthManager: { langPrefKey: kind => `kura_pref_${kind}_lang:test`, isSpoilerFree: () => false, prefKey: name => `kura_${name}:test` } });
 // core/http.js is an import of main.js; run the real module in the same context.
 vm.runInContext(fs.readFileSync(new URL('../frontend/js/core/http.js', import.meta.url), 'utf8').replace(/^export /gm, ''), context);
 vm.runInContext(fs.readFileSync(new URL('../frontend/js/player/tracks.js', import.meta.url), 'utf8').replace(/^export /gm, ''), context);
@@ -40,6 +48,14 @@ for (const url of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</scri
 assert.equal(context.catalogueImageUrl('/poster.jpg?a=1&b=2'), '/poster.jpg?a=1&b=2');
 assert.equal(context.catalogueImageUrl('https://example.com/poster.jpg'), 'https://example.com/poster.jpg');
 
+const movieOptions = context.episodeListOptions({ media_type: 'movie', title: 'KS Film' });
+assert.equal(movieOptions.movie, true);
+context.renderEpisodeList([{ id: 'film_movie', title: 'Capítulo 1', episode_number: 1, duration: 5400 }], target, '', {}, movieOptions);
+assert.ok(target.innerHTML.includes('KS Film') && target.innerHTML.includes('Película'));
+assert.ok(!target.innerHTML.includes('Capítulo 1') && !target.innerHTML.includes('Episodio 1'));
+context.renderEpisodeList([], target, '', {}, movieOptions);
+assert.ok(target.innerHTML.includes('El archivo de esta película no está en la biblioteca.'));
+
 const handlers = {};
 let selectedEpisode;
 context.document = { addEventListener: (name, handler) => { handlers[name] = handler; } };
@@ -47,6 +63,7 @@ context.window = { location: { hash: '' }, showEpisodeDetails: value => { select
 context.setupCatalogueActions();
 const route = '#/show/' + encodeURIComponent(id);
 handlers.click({ target: { closest: selector => {
+  if (selector === '[data-reveal-episode-id]') return null; // spoiler-free "Mostrar detalles" button
   assert.equal(selector, '[data-catalogue-route], .episode-item[data-episode-id]', 'Do not activate unrelated data-episode-id controls');
   return { dataset: { catalogueRoute: route } };
 } } });
@@ -54,7 +71,69 @@ assert.equal(context.window.location.hash, route);
 handlers.click({ target: { closest: () => ({ dataset: { episodeId: id } }) } });
 assert.equal(selectedEpisode, id, 'Episode cards must still open the details modal');
 const elements = new Map();
-const element = () => ({ innerHTML: '', style: { removeProperty() {} }, classList: { add() {}, remove() {} }, remove() {}, querySelectorAll: () => [], querySelector: () => null, insertAdjacentElement() {}, addEventListener() {} });
+const element = () => {
+  const attrs = Object.create(null);
+  const classListSet = new Set();
+  return {
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    style: {
+      removeProperty() {},
+      display: '',
+      borderColor: '',
+      color: '',
+      backgroundImage: '',
+      backgroundColor: '',
+      background: '',
+      backgroundSize: '',
+      backgroundPosition: '',
+      position: '',
+      inset: '',
+      width: '',
+      height: '',
+      objectFit: '',
+      opacity: '',
+      pointerEvents: ''
+    },
+    dataset: {},
+    classList: {
+      add(...tokens) { tokens.forEach(t => classListSet.add(t)); },
+      remove(...tokens) { tokens.forEach(t => classListSet.delete(t)); },
+      contains(t) { return classListSet.has(t); },
+      toggle(t, force) {
+        if (force === undefined) {
+          if (classListSet.has(t)) { classListSet.delete(t); return false; }
+          classListSet.add(t); return true;
+        }
+        if (force) { classListSet.add(t); return true; }
+        classListSet.delete(t); return false;
+      }
+    },
+    remove() {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    insertAdjacentElement() {},
+    addEventListener() {},
+    setAttribute(name, value) {
+      attrs[String(name).toLowerCase()] = String(value);
+    },
+    getAttribute(name) {
+      const key = String(name).toLowerCase();
+      return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
+    },
+    hasAttribute(name) {
+      const key = String(name).toLowerCase();
+      return Object.prototype.hasOwnProperty.call(attrs, key);
+    },
+    removeAttribute(name) {
+      const key = String(name).toLowerCase();
+      delete attrs[key];
+    }
+  };
+};
+context.document.documentElement = element();
+context.document.body = element();
 context.document.getElementById = key => {
   if (!elements.has(key)) elements.set(key, element());
   return elements.get(key);
@@ -70,11 +149,33 @@ assert.equal(context.location.hash, '#/player/' + encodeURIComponent(id));
 context.document.querySelector = () => element();
 context.document.createElement = element;
 context.localStorage = { getItem: () => null };
-context.fetch = async () => ({ json: async () => ({ show: { ...show, rating: 8.5, cast_members: [{ character: hostile, name: hostile }] }, episodes: [episode] }) });
+context.fetch = async url => {
+  const href = String(url);
+  if (href.includes('/api/comments')) {
+    return { ok: true, json: async () => ({ comments: [] }) };
+  }
+  if (href.includes('/api/favorites/check')) {
+    return { ok: true, json: async () => ({ favorited: false }) };
+  }
+  return {
+    ok: true,
+    json: async () => ({
+      show: { ...show, rating: 8.5, cast_members: [{ character: hostile, name: hostile }] },
+      episodes: [episode]
+    })
+  };
+};
 context.loadShowComments = async () => {};
 const loadPopularSidebar = context.loadPopularSidebar;
 context.loadPopularSidebar = async () => {};
 await context.loadShowDetails(id);
+assert.equal(loggedErrors.length, 0, `Unexpected errors logged during loadShowDetails: ${loggedErrors.join('; ')}`);
+assert.equal(typeof elements.get('detail-favorite-btn').onclick, 'function', 'Favorite button must be wired with a click handler');
+assert.equal(elements.get('detail-favorite-icon').getAttribute('fill'), 'none', 'Favorite icon fill attribute must reflect unfavorited state');
+assert.equal(elements.get('detail-favorite-text').textContent, 'Añadir a mi Lista', 'Favorite text must reflect unfavorited state');
+assert.equal(elements.get('detail-title').textContent, show.title, 'Show title must be set after details load');
+assert.equal(elements.get('detail-synopsis').textContent, show.synopsis, 'Show synopsis must be set after details load');
+assert.equal(typeof elements.get('btn-submit-comment').onclick, 'function', 'Comment submit button must be wired with a click handler');
 for (const key of ['detail-cast', 'detail-meta-badges', 'season-tabs']) {
   const markup = elements.get(key).innerHTML;
   assert.ok(markup.includes('&lt;script&gt;'), `${key} should retain escaped metadata`);
@@ -119,4 +220,38 @@ assert.ok(list().includes('Tu lista está vacía'), 'a genuinely empty list stil
 context.fetch = async () => { throw new TypeError('Failed to fetch'); };
 await context.renderHistoryView();
 assert.ok(elements.get('history-list').innerHTML.includes('Sin conexión') && !elements.get('history-list').innerHTML.includes('despejado'), 'history failure is not an empty history');
+assert.equal(loggedErrors.length, 0, `Unexpected errors logged during catalogue tests: ${loggedErrors.join('; ')}`);
+// Exercise the capture-phase fallback, including hero backdrop -> poster -> KS.
+context.HTMLImageElement = class {
+  constructor(src, fallback, poster) {
+    this.src = src;
+    this.dataset = { fallbackSrc: fallback };
+    this.poster = poster;
+    this.assignments = [];
+    this.classList = { add() {} };
+  }
+  getAttribute(name) { return name === 'data-poster-fallback' ? this.poster : null; }
+  removeAttribute() { this.poster = null; }
+  closest() { return null; }
+};
+context.document.baseURI = 'https://kurastream.online/';
+const placeholder = '/assets/illustrations/poster_placeholder.svg';
+const brokenPoster = new context.HTMLImageElement('https://kurastream.online/broken.jpg', placeholder);
+context.handleArtworkError({ target: brokenPoster });
+assert.equal(brokenPoster.src, placeholder);
+// Browser img.src resolves relative values to absolute URLs: do not reload a failing placeholder forever.
+brokenPoster.src = new URL(placeholder, context.document.baseURI).href;
+context.handleArtworkError({ target: brokenPoster });
+assert.equal(brokenPoster.src, new URL(placeholder, context.document.baseURI).href);
+const hero = new context.HTMLImageElement('https://kurastream.online/broken-bg.jpg', placeholder, '/broken-poster.jpg');
+context.handleArtworkError({ target: hero });
+assert.equal(hero.src, '/broken-poster.jpg');
+context.handleArtworkError({ target: hero });
+assert.equal(hero.src, placeholder);
+context.handleArtworkError({ target: {} });
+for (const file of ['poster', 'backdrop']) {
+  const svg = fs.readFileSync(new URL(`../frontend/assets/illustrations/${file}_placeholder.svg`, import.meta.url), 'utf8');
+  assert.ok(svg.includes('data:image/png;base64,'), 'Fallback must embed the actual KS logo without a second network request');
+}
+
 console.log('Catalogue hostile metadata and navigation regressions passed');

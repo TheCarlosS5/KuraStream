@@ -33,7 +33,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import com.kurastream.app.R
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.kurastream.app.core.designsystem.theme.*
@@ -42,8 +47,9 @@ import com.kurastream.app.core.model.WatchHistoryItem
 
 @Composable
 fun KuraTopBar(
-    title: String,
+    title: String = "",
     modifier: Modifier = Modifier,
+    titleContent: (@Composable () -> Unit)? = null,
     navigationIcon: (@Composable () -> Unit)? = null,
     actions: (@Composable RowScope.() -> Unit)? = null
 ) {
@@ -64,17 +70,133 @@ fun KuraTopBar(
                 navigationIcon()
                 Spacer(modifier = Modifier.width(KuraDimens.Space3))
             }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleLarge,
-                color = KuraColors.TextMain,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (titleContent != null) {
+                    titleContent()
+                } else {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = KuraColors.TextMain,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             if (actions != null) {
                 actions()
             }
+        }
+    }
+}
+
+/**
+ * Official KuraStream brand logo matching the web design mark:
+ * KS badge (the web app icon) + "Kura" (white) "Stream" (indigo) typography.
+ */
+@Composable
+fun KuraBrandLogo(
+    modifier: Modifier = Modifier,
+    badgeSize: Dp = 28.dp,
+    textSize: TextUnit = 20.sp,
+    showText: Boolean = true
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            painter = painterResource(id = R.drawable.ic_brand_ks),
+            contentDescription = stringResource(R.string.app_name),
+            tint = Color.Unspecified,
+            modifier = Modifier.size(badgeSize)
+        )
+        if (showText) {
+            Spacer(modifier = Modifier.width(KuraDimens.Space2))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Kura",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = textSize,
+                        letterSpacing = (-0.5).sp
+                    ),
+                    color = KuraColors.TextMain
+                )
+                Text(
+                    text = "Stream",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = textSize,
+                        letterSpacing = (-0.5).sp
+                    ),
+                    color = KuraColors.Primary
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Centered brand header for setup and authentication screens with large emblem and optional subtitle.
+ */
+@Composable
+fun KuraBrandHeader(
+    modifier: Modifier = Modifier,
+    badgeSize: Dp = 64.dp,
+    title: String? = null,
+    subtitle: String? = null
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            painter = painterResource(id = R.drawable.ic_brand_ks),
+            contentDescription = stringResource(R.string.app_name),
+            tint = Color.Unspecified,
+            modifier = Modifier.size(badgeSize)
+        )
+        Spacer(modifier = Modifier.height(KuraDimens.Space3))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Kura",
+                style = MaterialTheme.typography.headlineMedium.copy(
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.5).sp
+                ),
+                color = KuraColors.TextMain
+            )
+            Text(
+                text = "Stream",
+                style = MaterialTheme.typography.headlineMedium.copy(
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.5).sp
+                ),
+                color = KuraColors.Primary
+            )
+        }
+        if (!title.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(KuraDimens.Space2))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = KuraColors.TextMain,
+                textAlign = TextAlign.Center
+            )
+        }
+        if (!subtitle.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(KuraDimens.Space1))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = KuraColors.TextSecondary,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }
@@ -336,19 +458,18 @@ fun ShowPosterCard(
                 modifier = Modifier.fillMaxSize()
             )
             if (show.isAiring) {
-                Box(
+                AiringTag(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(KuraDimens.Space2)
-                ) {
-                    KuraBadge(text = "En Emisión", isAccent = true)
-                }
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                )
             }
         }
         Spacer(modifier = Modifier.height(KuraDimens.Space2))
         Text(
             text = show.title,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
             color = KuraColors.TextMain,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -365,6 +486,32 @@ fun ShowPosterCard(
             )
             KuraRatingBadge(rating = show.rating)
         }
+    }
+}
+
+/** Small "● EMISIÓN" tag for posters, same as the web cards (a full badge covered half a 112 dp poster). */
+@Composable
+private fun AiringTag(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .background(KuraColors.SurfaceOverlay, KuraShapes.Small)
+            .border(1.dp, KuraColors.Success.copy(alpha = 0.35f), KuraShapes.Small)
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(5.dp)
+                .background(KuraColors.Success, KuraShapes.Round)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = "EMISIÓN",
+            color = KuraColors.Success,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.3.sp
+        )
     }
 }
 

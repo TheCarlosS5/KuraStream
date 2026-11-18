@@ -53,7 +53,7 @@ $libraryDir = LIBRARY_DIR;
 
 if (!function_exists('serveStaticFile')) {
     /** Serve a request-relative file only when its canonical path stays below $root. */
-    function serveStaticFile(string $root, string $relativePath, ?string $cacheControl = null): bool {
+    function serveStaticFile(string $root, string $relativePath, ?string $cacheControl = null, bool $allowVideo = false): bool {
         $realRoot = realpath($root);
         if ($realRoot === false) {
             return false;
@@ -68,7 +68,7 @@ if (!function_exists('serveStaticFile')) {
         // Direct raw video files must NOT be served via serveStaticFile under library
         $ext = strtolower(pathinfo($candidate, PATHINFO_EXTENSION));
         $videoExts = ['mkv', 'mp4', 'webm', 'ts', 'avi', 'mov', 'm4v'];
-        if (in_array($ext, $videoExts, true)) {
+        if (!$allowVideo && in_array($ext, $videoExts, true)) {
             return false;
         }
 
@@ -415,6 +415,10 @@ if (preg_match('#^/api/progress/([^/]+)$#', $uri, $m) && $method === 'POST') {
     HistoryController::saveProgress(urldecode($m[1]));
 }
 
+if (preg_match('#^/api/progress/([^/]+)$#', $uri, $m) && $method === 'PATCH') {
+    HistoryController::patchProgress(urldecode($m[1]));
+}
+
 if ($uri === '/api/progress' && $method === 'POST') {
     HistoryController::saveProgress();
 }
@@ -612,29 +616,8 @@ if (($uri === '/api/admin/tmdb/search' || $uri === '/api/search-tmdb' || $uri ==
 }
 
 if ($uri === '/api/placeholder-poster' && $method === 'GET') {
-    $title = htmlspecialchars($_GET['title'] ?? 'KuraStream', ENT_QUOTES, 'UTF-8');
     @header('Content-Type: image/svg+xml; charset=utf-8');
-    echo <<<SVG
-<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">
-  <defs>
-    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#111824"/>
-      <stop offset="100%" stop-color="#080A10"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="45%" r="40%">
-      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.2"/>
-      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect width="300" height="450" fill="url(#g)"/>
-  <rect width="300" height="450" fill="url(#glow)"/>
-  <rect x="20" y="20" width="260" height="410" rx="12" fill="none" stroke="#263447" stroke-width="1.5" stroke-opacity="0.6"/>
-  <circle cx="150" cy="195" r="44" fill="#172131" stroke="#34465E" stroke-width="1.5"/>
-  <polygon points="144,180 166,195 144,210" fill="#818CF8"/>
-  <text x="150" y="275" font-family="'Outfit', system-ui, sans-serif" font-size="15" font-weight="700" fill="#F5F7FB" text-anchor="middle">{$title}</text>
-  <text x="150" y="298" font-family="'Inter', system-ui, sans-serif" font-size="11" font-weight="500" fill="#7D899C" letter-spacing="1" text-anchor="middle">KURASTREAM</text>
-</svg>
-SVG;
+    readfile(__DIR__ . '/../frontend/assets/illustrations/poster_placeholder.svg');
     exit();
 }
 
@@ -687,6 +670,9 @@ if ($uri === '/api/party/sse-ticket' && $method === 'POST') {
 // Rescan / Repair trigger
 if (($uri === '/api/admin/scan' || $uri === '/api/admin/repair-library') && $method === 'POST') {
     $admin = AuthMiddleware::requireAdmin();
+    if (!kuraMediaProcessingAllowed()) {
+        jsonError(KURA_MEDIA_PREPARATION_MESSAGE, 409, ['code' => 'MEDIA_PREPARATION_REQUIRED']);
+    }
     require_once __DIR__ . '/services/JobQueue.php';
     if (JobQueue::shouldQueue()) {
         // Scanning probes every new file with ffprobe: too slow for a web request, so the worker does it.
@@ -695,6 +681,12 @@ if (($uri === '/api/admin/scan' || $uri === '/api/admin/repair-library') && $met
     }
     $res = LibraryScanner::runScan();
     jsonResponse($res);
+}
+
+// Who is watching, recent activity, biggest shows on disk and how many episodes still fit
+if ($uri === '/api/admin/activity' && $method === 'GET') {
+    AuthMiddleware::requireAdmin();
+    jsonResponse(array_merge(['success' => true], AdminController::activity()));
 }
 
 // Live health of the machine for the admin panel (worker, jobs, backups, disks, ffmpeg, Watch Party viewers, load)

@@ -4,6 +4,7 @@ require_once __DIR__ . '/../db.php';
 require_once __DIR__ . '/../middleware/Input.php';
 require_once __DIR__ . '/../middleware/AuthMiddleware.php';
 require_once __DIR__ . '/PlayerController.php';
+require_once __DIR__ . '/ShowController.php';
 
 class HistoryController {
     private static function resolveUserAndProfile(): array {
@@ -20,7 +21,8 @@ class HistoryController {
         $stmt = $db->prepare("
             SELECT w.*, 
                    e.show_id, e.season_number, e.episode_number, e.thumbnail_path, e.duration as ep_duration,
-                   s.title as show_title, s.poster_path, s.backdrop_path
+                   s.title as show_title, s.poster_path, s.backdrop_path,
+                   s.age_rating, s.genres
             FROM watch_history w
             LEFT JOIN episodes e ON w.episode_id = e.id
             LEFT JOIN shows s ON e.show_id = s.id
@@ -30,16 +32,29 @@ class HistoryController {
         $stmt->execute(['user' => $username, 'prof' => $profile]);
         $history = $stmt->fetchAll();
 
-        foreach ($history as &$item) {
+        $filtered = [];
+        foreach ($history as $item) {
+            if (!empty($item['show_id'])) {
+                $showData = [
+                    'id' => $item['show_id'],
+                    'age_rating' => $item['age_rating'] ?? null,
+                    'genres' => $item['genres'] ?? '',
+                ];
+                if (ShowController::isRestrictedForActiveProfile($showData)) {
+                    continue;
+                }
+            }
+            unset($item['age_rating'], $item['genres']);
             $item['progress_seconds'] = (float)($item['progress_seconds'] ?? 0);
             $item['duration'] = (float)(!empty($item['duration']) ? $item['duration'] : ($item['ep_duration'] ?? 0));
             $item['completed'] = (bool)($item['completed'] ?? false);
             // PDO returns strings; typed clients (Android) expect numbers.
             if (isset($item['season_number'])) $item['season_number'] = (int)$item['season_number'];
             if (isset($item['episode_number'])) $item['episode_number'] = (int)$item['episode_number'];
+            $filtered[] = $item;
         }
 
-        jsonResponse($history);
+        jsonResponse($filtered);
     }
 
     /**
@@ -59,7 +74,8 @@ class HistoryController {
             SELECT w.episode_id, w.progress_seconds, w.duration, w.completed, w.updated_at,
                    e.show_id, e.season_number, e.episode_number, e.title AS episode_title,
                    e.thumbnail_path, e.duration AS ep_duration, e.outro_start,
-                   s.title AS show_title, s.poster_path, s.backdrop_path, s.media_type
+                   s.title AS show_title, s.poster_path, s.backdrop_path, s.media_type,
+                   s.age_rating, s.genres
             FROM watch_history w
             JOIN episodes e ON w.episode_id = e.id
             JOIN shows s ON e.show_id = s.id
@@ -67,6 +83,15 @@ class HistoryController {
         ");
         $stmt->execute(['user' => $username, 'prof' => $profile]);
         $rows = $stmt->fetchAll();
+
+        $rows = array_values(array_filter($rows, function (array $r) {
+            $showData = [
+                'id' => $r['show_id'] ?? null,
+                'age_rating' => $r['age_rating'] ?? null,
+                'genres' => $r['genres'] ?? '',
+            ];
+            return !ShowController::isRestrictedForActiveProfile($showData);
+        }));
 
         $items = self::buildContinueWatching($rows, function (array $showIds) use ($db) {
             $placeholders = implode(',', array_fill(0, count($showIds), '?'));
@@ -85,14 +110,25 @@ class HistoryController {
      * art instead. The show-wide images stay available as show_poster_path / show_backdrop_path.
      */
     public static function withSeasonArt(array $items): array {
+        $showIds = [];
+        foreach ($items as $item) {
+            $showId = (string)($item['show_id'] ?? '');
+            if ($showId !== '' && isset($item['season_number'])) {
+                $showIds[] = $showId;
+            }
+        }
+
         $cache = [];
+        if (!empty($showIds)) {
+            foreach (DbHelper::getSeasonsForShows($showIds) as $row) {
+                $sid = (string)($row['show_id'] ?? '');
+                $cache[$sid][(int)$row['season_number']] = $row;
+            }
+        }
+
         foreach ($items as &$item) {
             $showId = (string)($item['show_id'] ?? '');
             if ($showId === '' || !isset($item['season_number'])) continue;
-            if (!array_key_exists($showId, $cache)) {
-                $cache[$showId] = [];
-                foreach (DbHelper::getShowSeasons($showId) as $row) $cache[$showId][(int)$row['season_number']] = $row;
-            }
             $season = $cache[$showId][(int)$item['season_number']] ?? null;
             $item['show_poster_path'] = $item['poster_path'] ?? '';
             $item['show_backdrop_path'] = $item['backdrop_path'] ?? '';
@@ -325,6 +361,52 @@ class HistoryController {
         jsonResponse($response);
     }
 
+    public static function patchProgress(?string $episodeId = null): void {
+        $token = AuthMiddleware::getBearerToken();
+        if ($token) {
+            $tokenData = AuthMiddleware::sessionPayload($token);
+            if (($tokenData['role'] ?? '') === 'admin' && empty($tokenData['profile_name']) && empty($tokenData['profile_id'])) {
+                jsonResponse(['success' => true, 'admin_preview' => true]);
+                return;
+            }
+        }
+        $raw = file_get_contents('php://input');
+        $data = json_decode($raw, true) ?: ($GLOBALS['_MOCKED_JSON_INPUT'] ?? []);
+
+        list($username, $profile) = self::resolveUserAndProfile();
+
+        $epId = $episodeId ?: ($data['episode_id'] ?? ($_GET['episode_id'] ?? ''));
+        if (empty($epId) || !is_string($epId)) {
+            jsonError('episode_id requerido', 400);
+        }
+
+        $canonicalEp = DbHelper::getEpisode($epId);
+        if (!$canonicalEp) {
+            jsonError('Episodio no encontrado', 404);
+        }
+
+        if (!empty($canonicalEp['show_id'])) {
+            PlayerController::checkKidsModeAccess($canonicalEp['show_id']);
+        }
+
+        if (!isset($data['completed'])) {
+            jsonError('El campo completed es requerido', 400);
+        }
+        if (!is_bool($data['completed'])) {
+            jsonError('El campo completed debe ser booleano', 400);
+        }
+
+        $completed = $data['completed'];
+        if ($completed) {
+            $duration = !empty($canonicalEp['duration']) ? (float)$canonicalEp['duration'] : 0.0;
+            DbHelper::saveProgress($username, $profile, (string)$canonicalEp['id'], $duration, $duration, true);
+            jsonResponse(['success' => true, 'completed' => true]);
+        } else {
+            DbHelper::deleteHistoryItem($username, $profile, (string)$canonicalEp['id']);
+            jsonResponse(['success' => true, 'completed' => false]);
+        }
+    }
+
     public static function updateProgress(): void {
         self::saveProgress();
     }
@@ -341,6 +423,10 @@ class HistoryController {
         ");
         $stmt->execute(['user' => $username, 'prof' => $profile]);
         $favorites = $stmt->fetchAll();
+
+        $favorites = array_values(array_filter($favorites, function (array $s) {
+            return !ShowController::isRestrictedForActiveProfile($s);
+        }));
 
         jsonResponse($favorites);
     }

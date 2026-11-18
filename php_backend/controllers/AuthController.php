@@ -332,7 +332,16 @@ class AuthController {
         $username = $authUser['username'];
 
         $raw = file_get_contents('php://input');
-        $data = json_decode($raw, true) ?: [];
+        if ($raw === false || trim($raw) === '') {
+            jsonError('El cuerpo de la solicitud no puede estar vacío; se requiere un objeto JSON', 400);
+        }
+
+        $decoded = json_decode($raw, false);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_object($decoded)) {
+            jsonError('El cuerpo de la solicitud debe ser un objeto JSON válido', 400);
+        }
+
+        $data = json_decode($raw, true);
 
         $profile = DbHelper::saveUserProfile($username, $data);
         $response = ['success' => true, 'profile' => $profile];

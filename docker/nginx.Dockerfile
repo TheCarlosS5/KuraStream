@@ -11,7 +11,7 @@ COPY scripts/build.mjs scripts/build.mjs
 RUN node scripts/build.mjs
 
 # Stage 2: nginx
-FROM nginx:1.27-alpine
+FROM nginx:1.30.6-alpine
 COPY deploy/nginx/kurastream.conf.template /etc/nginx/templates/default.conf.template
 COPY deploy /app/deploy
 COPY --from=web /src/frontend /app/frontend

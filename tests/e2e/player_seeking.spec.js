@@ -13,14 +13,19 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
   test('Direct Play (MP4): Clicking progress bar, dragging scrubber, and keyboard hotkeys seek forward/backward', async ({ page }) => {
     page.on('pageerror', err => { throw err; });
     await page.addInitScript(() => {
-      window.HTMLMediaElement.prototype.play = function() {
-        this.dispatchEvent(new Event('play'));
-        this.dispatchEvent(new Event('playing'));
-        return Promise.resolve();
+      // Muted playback is allowed on initial navigation in Chromium.
+      localStorage.setItem('kura_player_muted', '1');
+      const b64 = obj => btoa(JSON.stringify(obj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const payload = {
+        username: 'admin',
+        role: 'admin',
+        profile_id: 'prof_admin',
+        profile_name: 'Principal',
+        exp: Math.floor(Date.now() / 1000) + 86400
       };
-      localStorage.setItem('token', 'mock_admin_token_seek_qa');
-      localStorage.setItem('user', JSON.stringify({ username: 'admin', role: 'admin' }));
-      localStorage.setItem('kura_active_profile', 'Principal');
+      localStorage.setItem('kurastream_jwt', `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64(payload)}.signature`);
+      localStorage.setItem('kurastream_user', JSON.stringify({ username: 'admin', role: 'admin' }));
+      localStorage.setItem('kurastream_active_profile', JSON.stringify({ id: 'prof_admin', name: 'Principal', is_kids: false }));
     });
 
     const testShowId = 'show_seek_mp4';
@@ -58,10 +63,29 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
       audio_tracks: [
         { track_number: 0, language: 'jpn', title: 'Japanese Stereo', channels: 2, codec: 'aac' }
       ],
-      subtitle_tracks: []
+      subtitle_tracks: [{ track_number: 0, index: 2, language: 'spa', is_default: true }]
     };
     mockShow.episodes = [mockEpisode];
 
+    await page.route('**/api/profiles', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { id: 'prof_admin', name: 'Principal', is_kids: false, avatar: null, color: '#e50914' }
+        ])
+      });
+    });
+    let notifyStreamRequested;
+    const streamRequested = new Promise(resolve => { notifyStreamRequested = resolve; });
+    await page.route('**/api/history*', async route => {
+      // A slow history query must not hold up the video request.
+      await streamRequested;
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+    });
+    await page.route('**/api/notifications/unread-count', async route => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ unread_count: 0 }) });
+    });
     await page.route(`**/api/shows/${testShowId}`, async route => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockShow) });
     });
@@ -71,7 +95,44 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
     await page.route(`**/api/progress/${testEpId}*`, async route => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ progress: 0, completed: false }) });
     });
+    await page.route(`**/api/subtitles/${testEpId}/0*`, route => route.fulfill({
+      contentType: 'text/plain',
+      body: `[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Green,Arial,32,&H0000FF00,&H0000FF00,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+Style: Red,Arial,32,&H000000FF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+Style: Blue,Arial,32,&H00FF0000,&H00FF0000,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:12.00,Green,,0,0,0,,Primero
+Dialogue: 0,0:00:16.00,0:00:26.00,Blue,,0,0,0,,Atrás
+Dialogue: 0,0:00:27.00,0:00:36.00,Red,,0,0,0,,Adelante`
+    }));
+    await page.route(`**/api/episodes/${testEpId}/fonts`, route => route.fulfill({ json: { fonts: [] } }));
+
     await page.route(`**/api/stream/${testEpId}*`, async route => {
+      const url = route.request().url();
+      if (url.includes(`/api/stream/${testEpId}/availability`)) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            mode: 'direct',
+            busy: false,
+            active_transcodes: 0,
+            max_transcodes: 2
+          })
+        });
+        return;
+      }
+      notifyStreamRequested();
       await route.fulfill({
         status: 200,
         contentType: 'video/mp4',
@@ -86,6 +147,22 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
     await expect(page.locator('#player-container')).toBeVisible();
     const progressBar = page.locator('#player-progress-bar');
     await expect(progressBar).toBeVisible();
+    await expect(page.locator('#video-element')).toHaveAttribute('src', new RegExp(`/api/stream/${testEpId}`));
+
+    const video = page.locator('#video-element');
+    await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThan(0);
+
+    const subtitle = page.locator('#player-container .libassjs-canvas');
+    const hasSubtitleColor = channel => subtitle.evaluate((canvas, color) => {
+      const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i + 3] > 100 && pixels[i + color] > 200 &&
+            pixels[i + (color + 1) % 3] < 40 && pixels[i + (color + 2) % 3] < 40) return true;
+      }
+      return false;
+    }, channel);
+    await expect(subtitle).toBeVisible();
+    await expect.poll(() => hasSubtitleColor(1)).toBe(true);
 
     // 1. Click at 50%
     const box = await progressBar.boundingBox();
@@ -93,8 +170,12 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
     if (box) {
       await page.mouse.click(box.x + (box.width * 0.5), box.y + (box.height * 0.5));
     }
-    const timeCurrent = page.locator('#player-time-current');
-    await expect(timeCurrent).not.toHaveText('0:00');
+    await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThan(25);
+    await expect.poll(() => hasSubtitleColor(0)).toBe(true);
+
+    // Seek back to a different ASS cue and check actual pixels from the renderer.
+    await page.keyboard.press('ArrowLeft');
+    await expect.poll(() => hasSubtitleColor(2)).toBe(true);
 
     // 2. Keyboard seeking: ArrowRight (+10s)
     await page.keyboard.press('ArrowRight');
@@ -121,14 +202,24 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
   test('Remuxed Anime (MKV): Seeking requests backend stream with &start= parameter and updates timeline offset', async ({ page }) => {
     page.on('pageerror', err => { throw err; });
     await page.addInitScript(() => {
+      window.playbackSources = [];
       window.HTMLMediaElement.prototype.play = function() {
+        if (this.id === 'video-element') window.playbackSources.push(this.getAttribute('src'));
         this.dispatchEvent(new Event('play'));
         this.dispatchEvent(new Event('playing'));
         return Promise.resolve();
       };
-      localStorage.setItem('token', 'mock_admin_token_seek_qa');
-      localStorage.setItem('user', JSON.stringify({ username: 'admin', role: 'admin' }));
-      localStorage.setItem('kura_active_profile', 'Principal');
+      const b64 = obj => btoa(JSON.stringify(obj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const payload = {
+        username: 'admin',
+        role: 'admin',
+        profile_id: 'prof_admin',
+        profile_name: 'Principal',
+        exp: Math.floor(Date.now() / 1000) + 86400
+      };
+      localStorage.setItem('kurastream_jwt', `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64(payload)}.signature`);
+      localStorage.setItem('kurastream_user', JSON.stringify({ username: 'admin', role: 'admin' }));
+      localStorage.setItem('kurastream_active_profile', JSON.stringify({ id: 'prof_admin', name: 'Principal', is_kids: false }));
     });
 
     const testShowId = 'show_seek_mkv';
@@ -171,7 +262,24 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
     mockShow.episodes = [mockEpisode];
 
     const streamRequests = [];
+    let releaseProbe;
+    const pendingProbe = new Promise(resolve => { releaseProbe = resolve; });
 
+    await page.route('**/api/profiles', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          { id: 'prof_admin', name: 'Principal', is_kids: false, avatar: null, color: '#e50914' }
+        ])
+      });
+    });
+    await page.route('**/api/history*', async route => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+    });
+    await page.route('**/api/notifications/unread-count', async route => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ unread_count: 0 }) });
+    });
     await page.route(`**/api/shows/${testShowId}`, async route => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockShow) });
     });
@@ -181,8 +289,33 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
     await page.route(`**/api/progress/${testEpId}*`, async route => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ progress: 0, completed: false }) });
     });
-    await page.route(`**/api/stream/${testEpId}*`, async route => {
+    await page.route(url => url.pathname === `/api/stream/${testEpId}` || url.pathname === `/api/stream/${testEpId}/availability`, async route => {
       const url = route.request().url();
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/availability')) {
+        const start = parseFloat(parsed.searchParams.get('start') || '0');
+        if (start === 240) {
+          // Leave availability unanswered until the player reports that it cannot synchronize.
+          await pendingProbe;
+          await route.abort().catch(() => {});
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            mode: 'transcode',
+            start_exact: start === 15,
+            start_keyframe: start > 15 ? start : null,
+            start_request: start > 15 ? start : null,
+            busy: false,
+            active_transcodes: 0,
+            max_transcodes: 2
+          })
+        });
+        return;
+      }
       streamRequests.push(url);
       await route.fulfill({
         status: 200,
@@ -191,15 +324,19 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
       });
     });
 
-    await page.goto(`/#/player/${testEpId}`);
+    await page.goto(`/#/player/${testEpId}?t=15`);
     await page.waitForLoadState('domcontentloaded');
 
     await expect(page.locator('#player-container')).toBeVisible();
     const progressBar = page.locator('#player-progress-bar');
     await expect(progressBar).toBeVisible();
 
-    // Initial stream load should have occurred without start
-    expect(streamRequests.length).toBeGreaterThanOrEqual(1);
+    // The development server confirmed an exact start from its own metadata.
+    await expect.poll(() => streamRequests.length).toBeGreaterThanOrEqual(1);
+    expect(new URL(streamRequests[0]).searchParams.get('start')).toBe('15');
+    expect(new URL(streamRequests[0]).searchParams.has('codec')).toBe(false);
+    await expect.poll(() => page.evaluate(() => window.playbackSources[0])).toContain(`/api/stream/${testEpId}?`);
+    await expect(page.locator('#video-element')).toHaveAttribute('src', new RegExp(`/api/stream/${testEpId}`));
 
     // 1. Click at 50% (approx 600s)
     const box = await progressBar.boundingBox();
@@ -210,10 +347,10 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
 
     // Wait for the debounced / reloaded stream request with &start=
     await expect.poll(() => {
-      return streamRequests.some(url => url.includes('start='));
+      return streamRequests.slice(1).some(url => url.includes('start='));
     }, { timeout: 3000 }).toBe(true);
 
-    const seekReq = streamRequests.find(url => url.includes('start='));
+    const seekReq = streamRequests.slice(1).find(url => url.includes('start='));
     expect(seekReq).toBeDefined();
 
     // 2. Keyboard seeking: ArrowRight (+10s)
@@ -231,8 +368,12 @@ test.describe('KuraStream Player Seeking Suite (Timeline & Keyboard)', () => {
     await page.keyboard.press('2');
     await expect(hudPill).toContainText('20%');
 
-    await expect.poll(() => {
-      return streamRequests.some(url => url.includes('start=240'));
-    }, { timeout: 3000 }).toBe(true);
+    try {
+      await expect(page.locator('#player-error-title')).toHaveText('No se pudo ajustar la posición', { timeout: 6000 });
+      expect(streamRequests.some(url => new URL(url).searchParams.get('start') === '240')).toBe(false);
+      expect(streamRequests.some(url => new URL(url).searchParams.has('transcode'))).toBe(false);
+    } finally {
+      releaseProbe();
+    }
   });
 });

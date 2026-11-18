@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/FfmpegScanner.php';
+require_once __DIR__ . '/PreparedFontCache.php';
 
 /**
  * Extracted subtitle tracks (.ass) and embedded fonts, shared by the web requests and the background worker.
@@ -18,7 +19,11 @@ class SubtitleCache {
     }
 
     public static function fontsDir(string $videoPath): string {
-        return self::dir() . '/fonts/' . md5($videoPath);
+        clearstatcache(true, $videoPath);
+        $mtime = @filemtime($videoPath);
+        $size = @filesize($videoPath);
+        $meta = ($mtime !== false && $size !== false) ? ($mtime . '_' . $size) : '0_0';
+        return self::dir() . '/fonts/' . md5($videoPath . '_' . $meta);
     }
 
     public static function maxProcesses(): int {
@@ -26,20 +31,37 @@ class SubtitleCache {
         return max(1, min(16, $n));
     }
 
-    /** @return array{0: ?array, 1: int} the track entry the client asked for (or null) and its stream index (-1 = by position) */
+    /** Accept integer positions without float coercion or overflow. */
+    public static function trackOrdinal($value): ?int {
+        if (is_int($value)) return $value >= 0 ? $value : null;
+        if (!is_string($value) || !preg_match('/\A[0-9]+\z/', $value)) return null;
+        $digits = ltrim($value, '0');
+        if ($digits === '') return 0;
+        $maximum = (string)PHP_INT_MAX;
+        if (strlen($digits) > strlen($maximum)
+            || (strlen($digits) === strlen($maximum) && strcmp($digits, $maximum) > 0)) {
+            return null;
+        }
+        return (int)$digits;
+    }
+
+    /** @return array{0: array|string|null, 1: int} selected metadata and stream index (-1 = by position) */
     public static function resolveTrack(array $ep, $trackNum): array {
         $tracks = !empty($ep['subtitle_tracks']) ? (is_array($ep['subtitle_tracks']) ? $ep['subtitle_tracks'] : json_decode($ep['subtitle_tracks'], true)) : [];
         $t = null;
         $trackIndex = -1;
         if (is_array($tracks) && count($tracks) > 0) {
-            $t = array_values(array_filter($tracks, fn($x) => isset($x['track_number']) && (string)$x['track_number'] === (string)$trackNum))[0] ?? null;
-            if (!$t && isset($tracks[(int)$trackNum])) {
-                $t = $tracks[(int)$trackNum];
+            $ordinal = self::trackOrdinal($trackNum);
+            $selectorStr = is_scalar($trackNum) ? (string)$trackNum : '';
+
+            $t = array_values(array_filter($tracks, fn($x) => is_array($x) && isset($x['track_number']) && (string)$x['track_number'] === $selectorStr))[0] ?? null;
+            if (!$t && $ordinal !== null && isset($tracks[$ordinal])) {
+                $t = $tracks[$ordinal];
             }
-            if (!$t) {
-                $t = array_values(array_filter($tracks, fn($x) => isset($x['index']) && (string)$x['index'] === (string)$trackNum))[0] ?? null;
+            if (!$t && $selectorStr !== '') {
+                $t = array_values(array_filter($tracks, fn($x) => is_array($x) && isset($x['index']) && (string)$x['index'] === $selectorStr))[0] ?? null;
             }
-            if ($t && isset($t['index'])) {
+            if ($t && is_array($t) && isset($t['index'])) {
                 $trackIndex = is_numeric($t['index']) ? (int)$t['index'] : -1;
             }
         }
@@ -47,10 +69,17 @@ class SubtitleCache {
     }
 
     public static function trackCacheFile(string $videoPath, int $trackIndex, $trackNum): string {
-        return self::dir() . '/' . md5($videoPath . '_' . $trackIndex . '_' . (int)$trackNum . '_' . @filemtime($videoPath)) . '.ass';
+        clearstatcache(true, $videoPath);
+        $mtime = @filemtime($videoPath);
+        $size = @filesize($videoPath);
+        $meta = ($mtime !== false && $size !== false) ? ($mtime . '_' . $size) : '0_0';
+        $safeOrdinal = self::trackOrdinal($trackNum) ?? 0;
+        // Older optional FFmpeg maps could cache the first subtitle under a missing track's key.
+        return self::dir() . '/' . md5('v2_' . $videoPath . '_' . $trackIndex . '_' . $safeOrdinal . '_' . $meta) . '.ass';
     }
 
     public static function isUsable(string $file): bool {
+        clearstatcache(true, $file);
         return is_file($file) && filesize($file) > 0;
     }
 
@@ -81,16 +110,23 @@ class SubtitleCache {
 
     /** Writes $cmdFor($tmpFile) output to $target atomically. Returns whether $target is usable afterwards. */
     private static function produce(string $target, callable $cmdFor, int $timeoutSeconds): bool {
+        if (!kuraMediaProcessingAllowed()) return self::isUsable($target);
         $dir = dirname($target);
         if (!is_dir($dir)) @mkdir($dir, 0777, true);
 
         // Same target: one extraction at a time; the ones that waited find the file ready.
         $lockFp = @fopen($target . '.lock', 'c');
-        if ($lockFp && !self::lockWithTimeout($lockFp, $timeoutSeconds + 5)) {
+        if (!$lockFp) {
+            clearstatcache(true, $target);
+            return self::isUsable($target);
+        }
+        if (!self::lockWithTimeout($lockFp, $timeoutSeconds + 5)) {
             fclose($lockFp);
+            clearstatcache(true, $target);
             return self::isUsable($target);
         }
         try {
+            clearstatcache(true, $target);
             if (self::isUsable($target)) {
                 return true;
             }
@@ -98,15 +134,18 @@ class SubtitleCache {
             if ($slot === null) {
                 return false;   // every extraction slot stayed busy: the caller answers "not available yet"
             }
+            $tmp = $target . '.' . getmypid() . '.part';
             try {
-                $tmp = $target . '.' . getmypid() . '.part';
-                $ok = self::runFfmpeg($cmdFor($tmp), $timeoutSeconds);
+                $cmd = (string)$cmdFor($tmp);
+                $ok = ($cmd !== '') && self::runFfmpeg($cmd, $timeoutSeconds);
                 if ($ok && self::isUsable($tmp) && @rename($tmp, $target)) {
                     return true;
                 }
-                @unlink($tmp);
                 return false;
             } finally {
+                if (is_file($tmp)) {
+                    @unlink($tmp);
+                }
                 self::release($slot);
             }
         } finally {
@@ -128,43 +167,51 @@ class SubtitleCache {
 
     /** Runs a command and returns true only when it exited 0 within the time limit. */
     private static function runFfmpeg(string $cmd, int $timeoutSeconds): bool {
-        $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $nullDev = (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null');
+        $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']], $pipes);
         if (!is_resource($proc)) {
             return false;
         }
         fclose($pipes[0]);
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
         $start = microtime(true);
         $exit = null;
+        $timedOut = false;
         while (true) {
-            // Drain the pipes so ffmpeg never blocks writing diagnostics.
-            fread($pipes[1], 8192);
-            fread($pipes[2], 8192);
             $status = proc_get_status($proc);
             if (!$status['running']) {
                 $exit = $status['exitcode'];
                 break;
             }
             if (microtime(true) - $start > $timeoutSeconds) {
-                @proc_terminate($proc, 9);
+                $timedOut = true;
+                if (PHP_OS_FAMILY === 'Windows') {
+                    @exec('taskkill /F /T /PID ' . (int)$status['pid'] . ' 2>NUL');
+                } else {
+                    @proc_terminate($proc, 9);
+                }
                 break;
             }
             usleep(20000);
         }
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        proc_close($proc);
-        return $exit === 0;
+        $closeCode = proc_close($proc);
+        if ($exit === null) {
+            $exit = $closeCode;
+        }
+        return !$timedOut && $exit === 0;
     }
 
     /** Extracts an embedded text track as ASS into the cache (atomically). */
     public static function ensureTrack(string $videoPath, int $trackIndex, $trackNum, int $timeoutSeconds = 20): ?string {
-        $cacheFile = self::trackCacheFile($videoPath, $trackIndex, $trackNum);
+        $ordinal = self::trackOrdinal($trackNum);
+        if ($trackIndex === -1 && $ordinal === null) {
+            return null;
+        }
+        $safeTrackNum = $ordinal ?? 0;
+        $cacheFile = self::trackCacheFile($videoPath, $trackIndex, $safeTrackNum);
         if (self::isUsable($cacheFile)) {
             return $cacheFile;
         }
-        $mapArg = ($trackIndex !== -1) ? "-map 0:{$trackIndex}" : '-map 0:s:' . (int)$trackNum . '?';
+        $mapArg = ($trackIndex !== -1) ? "-map 0:{$trackIndex}" : '-map 0:s:' . $safeTrackNum;
         $ok = self::produce($cacheFile, fn(string $tmp) =>
             sprintf('%s -nostdin -y -v error -i %s %s -f ass %s', FfmpegScanner::ffmpegBin(), escapeshellarg($videoPath), $mapArg, escapeshellarg($tmp)), $timeoutSeconds);
         return $ok ? $cacheFile : null;
@@ -172,17 +219,49 @@ class SubtitleCache {
 
     /** Converts an external SRT/VTT sidecar to ASS in the cache (atomically). */
     public static function ensureSidecarAss(string $sidecarPath, int $timeoutSeconds = 15): ?string {
-        $cacheFile = self::dir() . '/' . md5($sidecarPath . '_' . @filemtime($sidecarPath)) . '.ass';
+        clearstatcache(true, $sidecarPath);
+        if (!is_file($sidecarPath)) {
+            return null;
+        }
+        $content = @file_get_contents($sidecarPath);
+        if ($content === false || $content === '') {
+            return null;
+        }
+
+        $contentHash = hash('sha256', $content);
+        $cacheFile = self::dir() . '/' . md5($sidecarPath . '_' . $contentHash) . '.ass';
         if (self::isUsable($cacheFile)) {
             return $cacheFile;
         }
-        $ok = self::produce($cacheFile, fn(string $tmp) =>
-            sprintf('%s -nostdin -y -v error -i %s -f ass %s', FfmpegScanner::ffmpegBin(), escapeshellarg($sidecarPath), escapeshellarg($tmp)), $timeoutSeconds);
-        return $ok ? $cacheFile : null;
+
+        $sidecarExt = strtolower(pathinfo($sidecarPath, PATHINFO_EXTENSION));
+        $ext = in_array($sidecarExt, ['vtt', 'srt'], true) ? $sidecarExt : ($sidecarExt !== '' ? $sidecarExt : 'srt');
+
+        $snap = null;
+        try {
+            $ok = self::produce($cacheFile, function(string $tmp) use ($content, $ext, &$snap, $cacheFile) {
+                $snap = $cacheFile . '.' . getmypid() . '.' . bin2hex(random_bytes(4)) . '.snap.' . $ext;
+                $written = @file_put_contents($snap, $content);
+                if ($written !== strlen($content)) {
+                    if (is_file($snap)) {
+                        @unlink($snap);
+                    }
+                    return '';
+                }
+                return sprintf('%s -nostdin -y -v error -i %s -f ass %s', FfmpegScanner::ffmpegBin(), escapeshellarg($snap), escapeshellarg($tmp));
+            }, $timeoutSeconds);
+            return $ok ? $cacheFile : null;
+        } finally {
+            if ($snap !== null && is_file($snap)) {
+                @unlink($snap);
+            }
+        }
     }
 
     public static function fontsReady(string $videoPath): bool {
-        return is_file(self::fontsDir($videoPath) . '/.complete');
+        $marker = self::fontsDir($videoPath) . '/.complete';
+        clearstatcache(true, $marker);
+        return is_file($marker);
     }
 
     /**
@@ -193,7 +272,23 @@ class SubtitleCache {
      */
     public static function ensureFonts(string $videoPath, int $timeoutSeconds = 15): array {
         $dest = self::fontsDir($videoPath);
-        if (!self::fontsReady($videoPath)) {
+        if (PreparedFontCache::isPreparedVideo($videoPath)) {
+            $cached = PreparedFontCache::recover($videoPath, $dest, true);
+            if ($cached !== null) return $cached;
+            if (!is_dir(dirname($dest))) @mkdir(dirname($dest), 0777, true);
+            $preparedLock = @fopen($dest . '.lock', 'c');
+            if (!$preparedLock) return [];
+            try {
+                if (!self::lockWithTimeout($preparedLock, $timeoutSeconds + 5)) return [];
+                $recovered = PreparedFontCache::recover($videoPath, $dest);
+                if ($recovered === null) @unlink($dest . '/.complete');
+                return $recovered ?? [];
+            } finally {
+                flock($preparedLock, LOCK_UN);
+                fclose($preparedLock);
+            }
+        }
+        if (kuraMediaProcessingAllowed() && !self::fontsReady($videoPath)) {
             if (!is_dir(dirname($dest))) @mkdir(dirname($dest), 0777, true);
             $lockFp = @fopen($dest . '.lock', 'c');
             if ($lockFp && self::lockWithTimeout($lockFp, $timeoutSeconds + 5) && !self::fontsReady($videoPath)) {
@@ -222,8 +317,12 @@ class SubtitleCache {
             }
         }
         $fonts = [];
-        foreach (glob($dest . '/*.{ttf,otf,woff,woff2,TTF,OTF}', GLOB_BRACE) ?: [] as $f) {
-            $fonts[] = basename($f);
+        // GLOB_BRACE is unavailable on musl-based Linux distributions.
+        foreach (glob($dest . '/*') ?: [] as $f) {
+            if (is_file($f) && !is_link($f)
+                && in_array(strtolower(pathinfo($f, PATHINFO_EXTENSION)), ['ttf', 'otf', 'woff', 'woff2'], true)) {
+                $fonts[] = basename($f);
+            }
         }
         return $fonts;
     }
@@ -250,8 +349,8 @@ class SubtitleCache {
         $tracks = !empty($ep['subtitle_tracks']) ? (is_array($ep['subtitle_tracks']) ? $ep['subtitle_tracks'] : json_decode($ep['subtitle_tracks'], true)) : [];
         $hasEmbeddedText = false;
         foreach (is_array($tracks) ? $tracks : [] as $pos => $t) {
-            if (!empty($t['is_bitmap'])) continue;
-            if (($t['source'] ?? '') === 'external') {
+            if (is_array($t) && !empty($t['is_bitmap'])) continue;
+            if (is_array($t) && ($t['source'] ?? '') === 'external') {
                 if (!empty($t['filepath']) && is_file($t['filepath']) && !in_array(strtolower(pathinfo($t['filepath'], PATHINFO_EXTENSION)), ['ass', 'ssa'], true)) {
                     self::ensureSidecarAss($t['filepath']) !== null ? $out['tracks']++ : $out['failed']++;
                 }
@@ -259,7 +358,7 @@ class SubtitleCache {
             }
             $hasEmbeddedText = true;
             // The same lookup streamSubtitle does for the track number the client sends.
-            $trackNum = $t['track_number'] ?? $pos;
+            $trackNum = (is_array($t) && isset($t['track_number'])) ? $t['track_number'] : $pos;
             [, $trackIndex] = self::resolveTrack($ep, $trackNum);
             self::ensureTrack($file, $trackIndex, $trackNum) !== null ? $out['tracks']++ : $out['failed']++;
         }

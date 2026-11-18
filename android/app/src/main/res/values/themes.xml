@@ -9,7 +9,7 @@
 
     <style name="Theme.KuraStream.Splash" parent="Theme.SplashScreen">
         <item name="windowSplashScreenBackground">@color/kura_bg</item>
-        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_kurastream_logo</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_ks</item>
         <item name="postSplashScreenTheme">@style/Theme.KuraStream</item>
     </style>
 </resources>

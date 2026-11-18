@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { execSync } from 'child_process';
+import { seedShowAndEpisode, cleanupAuthIntegrationFixtures } from '../helpers/e2e_php_fixture.mjs';
 
 test.describe('KuraStream Auth & Profile PIN Security Integration Suite', () => {
   test.beforeEach(async ({ request }) => {
@@ -18,10 +18,21 @@ test.describe('KuraStream Auth & Profile PIN Security Integration Suite', () => 
     }
   });
 
+  let cleanupTarget = null;
+  test.afterEach(async () => {
+    if (cleanupTarget) {
+      cleanupAuthIntegrationFixtures(cleanupTarget);
+      cleanupTarget = null;
+    }
+  });
+
   test('Full 10-step Profile PIN bypass prevention and history isolation', async ({ request }) => {
     const timestamp = Date.now();
     const testUsername = `user_pin_${timestamp}`;
     const testPassword = 'SecurePassword123!';
+    const showId = `show_pin_test_${timestamp}`;
+    const episodeId = `ep_pin_test_${timestamp}`;
+    cleanupTarget = { showId, username: testUsername };
 
     // 1. Register a new user
     const regRes = await request.post('/api/register', {
@@ -126,18 +137,18 @@ test.describe('KuraStream Auth & Profile PIN Security Integration Suite', () => 
 
     // 10. Record watch progress under Profile B
     // Seed canonical show and episode in DB to preserve referential integrity
-    try {
-      const phpCode = `require_once 'php_backend/db.php'; DbHelper::saveShow(['id'=>'show_pin_test_${timestamp}','title'=>'Pin Test Show','media_type'=>'anime']); DbHelper::saveEpisode(['id'=>'ep_pin_test_${timestamp}','show_id'=>'show_pin_test_${timestamp}','season_number'=>1,'episode_number'=>1,'title'=>'Pin Test Ep','filepath'=>'/media/ep_pin_test.mp4','duration'=>1400.0]);`;
-      const b64 = Buffer.from(phpCode).toString('base64');
-      execSync(`php -r "eval(base64_decode('${b64}'));"`, { stdio: 'ignore' });
-    } catch {
-      // In environment without CLI PHP, ignore
-    }
+    seedShowAndEpisode({
+      showId,
+      episodeId,
+      title: 'Pin Test Show',
+      duration: 1400.0,
+      filepath: '/media/ep_pin_test.mp4'
+    });
 
     const saveProgressRes = await request.post('/api/progress', {
       headers: { Authorization: `Bearer ${tokenProfileB}` },
       data: {
-        episode_id: `ep_pin_test_${timestamp}`,
+        episode_id: episodeId,
         progress: 300,
         duration: 1400,
         completed: false
@@ -151,7 +162,7 @@ test.describe('KuraStream Auth & Profile PIN Security Integration Suite', () => 
     });
     expect(updatedHistBRes.status()).toBe(200);
     const updatedHistB = await updatedHistBRes.json();
-    expect(updatedHistB.some(item => item.episode_id === `ep_pin_test_${timestamp}`)).toBe(true);
+    expect(updatedHistB.some(item => item.episode_id === episodeId)).toBe(true);
 
     // 11. Select Profile A (no PIN required) -> 200 OK with Profile A token
     const selectARes = await request.post('/api/profiles/select', {
@@ -171,15 +182,6 @@ test.describe('KuraStream Auth & Profile PIN Security Integration Suite', () => 
     });
     expect(histARes.status()).toBe(200);
     const histAData = await histARes.json();
-    expect(histAData.some(item => item.episode_id === `ep_pin_test_${timestamp}`)).toBe(false);
-
-    // Cleanup seeded test fixtures
-    try {
-      const cleanupPhp = `require_once 'php_backend/db.php'; DbHelper::deleteShow('show_pin_test_${timestamp}');`;
-      const b64Clean = Buffer.from(cleanupPhp).toString('base64');
-      execSync(`php -r "eval(base64_decode('${b64Clean}'));"`, { stdio: 'ignore' });
-    } catch {
-      // Ignore
-    }
+    expect(histAData.some(item => item.episode_id === episodeId)).toBe(false);
   });
 });

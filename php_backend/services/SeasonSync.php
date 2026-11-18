@@ -208,11 +208,28 @@ class SeasonSync {
         return '';
     }
 
-    private static function seasonStatus(array $segments, array $chain, ?string $lastAirDate): ?string {
+    private static function releaseStatus(array $entry, string $today): ?string {
+        $status = $entry['status'] ?? null;
+        $end = $entry['endDate'] ?? [];
+        // A stale RELEASING flag must not outlive a known, fully dated finale.
+        if ($status === 'RELEASING' && checkdate((int)($end['month'] ?? 0), (int)($end['day'] ?? 0), (int)($end['year'] ?? 0))
+            && AnimeSources::dateKey($end) < $today) {
+            return 'FINISHED';
+        }
+        return in_array($status, ['RELEASING', 'NOT_YET_RELEASED', 'FINISHED', 'CANCELLED', 'HIATUS'], true)
+            ? $status
+            : null;
+    }
+
+    private static function seasonStatus(array $segments, array $chain, ?string $lastAirDate, ?array $entry): ?string {
         $statuses = [];
-        foreach ($segments as $s) {
-            foreach ($chain as $entry) {
-                if ((int)$entry['id'] === (int)$s['anilist_id']) $statuses[] = $entry['status'] ?? '';
+        $today = gmdate('Y-m-d');
+        $ids = array_column($segments, 'anilist_id');
+        if (!$ids && $entry !== null) $ids = [(int)$entry['id']];
+        foreach ($chain as $candidate) {
+            if (in_array((int)$candidate['id'], $ids, true)) {
+                $status = self::releaseStatus($candidate, $today);
+                if ($status !== null) $statuses[] = $status;
             }
         }
         if (in_array('RELEASING', $statuses, true)) return 'airing';
@@ -224,6 +241,26 @@ class SeasonSync {
             return $days <= 35 ? 'airing' : 'finished';
         }
         return null;
+    }
+
+    /**
+     * Status of the whole show. The AniList franchise (main series only) wins: a new season airing
+     * makes the show "airing" even before its files are in the library. Without it, the library's
+     * season statuses (TMDB air dates) decide. Null when nothing is known, so the stored value stays.
+     */
+    public static function showStatus(array $chain, array $seasonStatuses, ?string $today = null): ?string {
+        $today ??= gmdate('Y-m-d');
+        $franchise = array_filter(array_map(fn($entry) => self::releaseStatus($entry, $today), $chain));
+        if (!empty($franchise)) {
+            if (in_array('RELEASING', $franchise, true)) return 'airing';
+            if (in_array('NOT_YET_RELEASED', $franchise, true)) return 'upcoming';
+            return 'finished';
+        }
+        $known = array_values(array_filter($seasonStatuses));
+        if (empty($known)) return null;
+        if (in_array('airing', $known, true)) return 'airing';
+        if (in_array('upcoming', $known, true)) return 'upcoming';
+        return 'finished';
     }
 
     /**
@@ -304,7 +341,7 @@ class SeasonSync {
                 'year' => $year > 0 ? $year : ($existing['year'] ?? null),
                 'air_date' => $airDate ?: ($existing['air_date'] ?? null),
                 'episode_count' => $tmdbSeasons[$season]['episode_count'] ?? ($existing['episode_count'] ?? null),
-                'status' => $season === 0 ? null : (self::seasonStatus($mapping['segments'], $chain, $dates ? max($dates) : null) ?? ($existing['status'] ?? null)),
+                'status' => $season === 0 ? null : (self::seasonStatus($mapping['segments'], $chain, $dates ? max($dates) : null, $entry) ?? ($existing['status'] ?? null)),
                 'poster_path' => $poster !== '' ? $poster : ($existing['poster_path'] ?? ''),
                 'backdrop_path' => $backdrop !== '' ? $backdrop : ($existing['backdrop_path'] ?? ''),
                 'anilist_id' => $entry ? (int)$entry['id'] : ($existing['anilist_id'] ?? null),
@@ -314,8 +351,16 @@ class SeasonSync {
             $saved[] = $season;
         }
 
+        // The show's own status was only set at import, so finished shows kept saying "En emisión".
+        $seasonStatuses = array_map(fn($s) => DbHelper::getShowSeason($showId, $s)['status'] ?? null, $saved);
+        $showStatus = self::showStatus($chain, $seasonStatuses);
+        if ($showStatus !== null && $showStatus !== ($show['status'] ?? null)) {
+            DbHelper::updateShowStatus($showId, $showStatus);
+        }
+
         return [
             'show_id' => $showId,
+            'show_status' => $showStatus,
             'seasons' => $saved,
             'franchise_entries' => count($chain),
             'tmdb_seasons' => count($tmdbSeasons),
@@ -325,7 +370,7 @@ class SeasonSync {
 
     /**
      * Shows whose season data is missing or old: never synced, a library season without a row,
-     * or synced more than $maxAgeDays ago (airing shows: one day).
+     * or synced more than $maxAgeDays ago (airing or upcoming shows: one day).
      */
     public static function staleShowIds(int $maxAgeDays = 14): array {
         // One query for every show (it used to run two or three per show).
@@ -341,7 +386,8 @@ class SeasonSync {
         $ids = [];
         foreach ($rows as $row) {
             if (in_array($row['id'], $ids, true)) continue;
-            $limit = ($row['status'] ?? '') === 'airing' ? 1 : $maxAgeDays;
+            // Airing and announced shows are checked daily so "Próximamente" turns into "En emisión" on time.
+            $limit = in_array($row['status'] ?? '', ['airing', 'upcoming'], true) ? 1 : $maxAgeDays;
             $age = !empty($row['synced_at']) ? (time() - strtotime($row['synced_at'] . ' UTC')) / 86400 : INF;
             if ($age > $limit) {
                 $ids[] = $row['id'];

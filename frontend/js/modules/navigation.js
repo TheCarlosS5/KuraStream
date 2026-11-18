@@ -297,12 +297,41 @@ export function initHeaderDropdowns() {
 
 // The administration panel is a separate chunk (modules/admin_sidebar.js): regular viewers never download it.
 let adminPanel = null;
+let adminPanelPromise = null;
 
 export async function initAdminSidebar() {
-  adminPanel = adminPanel || await import('./admin_sidebar.js');
+  if (!adminPanel) {
+    if (!adminPanelPromise) {
+      adminPanelPromise = import('./admin_sidebar.js')
+        .then(mod => {
+          adminPanel = mod;
+          return mod;
+        })
+        .catch(err => {
+          adminPanelPromise = null;
+          adminPanel = null;
+          throw err;
+        });
+    }
+    await adminPanelPromise;
+  }
+
+  // Cancel initialization if the user navigated away from /admin while the chunk was downloading
+  const currentPath = (typeof window !== 'undefined' && window.location.hash)
+    ? window.location.hash.slice(1).split('?')[0] || '/'
+    : '';
+  if (currentPath !== '/admin') {
+    if (adminPanel && typeof adminPanel.stopAdminPolling === 'function') {
+      adminPanel.stopAdminPolling();
+    }
+    return;
+  }
+
   adminPanel.initAdminSidebar();
 }
 
 export function stopAdminPolling() {
-  if (adminPanel) adminPanel.stopAdminPolling();
+  if (adminPanel && typeof adminPanel.stopAdminPolling === 'function') {
+    adminPanel.stopAdminPolling();
+  }
 }

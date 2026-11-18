@@ -35,7 +35,7 @@
   max-width: 100vw;
   height: var(--header-height);
   z-index: var(--z-header);
-  background: rgba(8, 10, 16, 0.85);
+  background: var(--header-bg, rgba(8, 10, 16, 0.85));
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   border-bottom: 1px solid var(--border-color);
@@ -48,9 +48,9 @@
 }
 
 .app-header.scrolled {
-  background: rgba(8, 10, 16, 0.97);
+  background: var(--header-bg-scrolled, rgba(8, 10, 16, 0.97));
   border-bottom-color: var(--border-strong);
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.7);
+  box-shadow: var(--shadow-md);
 }
 
 /* Header Brand / Logo */
@@ -138,12 +138,12 @@
   background: rgba(255, 255, 255, 0.05);
 }
 
+/* Active section: an accent underline instead of a raised pill */
 .nav-link.active {
   color: var(--text-main);
-  background: var(--surface-raised);
-  border: 1px solid var(--border-color);
   font-weight: 600;
-  box-shadow: var(--shadow-sm);
+  border-radius: 0;
+  box-shadow: inset 0 -2px 0 var(--accent-color);
 }
 
 .nav-link.active i,
@@ -328,7 +328,7 @@
   color: #080A10;
   font-size: 0.72rem;
   font-weight: 800;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-round);
   padding: 1px 5px;
   min-width: 18px;
   text-align: center;
@@ -338,7 +338,8 @@
   position: absolute;
   top: calc(100% + 10px);
   right: 0;
-  width: 340px;
+  width: 350px;
+  max-width: calc(100vw - 24px);
   background: var(--surface-color);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-card);
@@ -347,6 +348,13 @@
   display: none;
   flex-direction: column;
   overflow: hidden;
+}
+
+@media (max-width: 600px) {
+  .notifications-dropdown {
+    width: min(340px, calc(100vw - 20px));
+    right: -44px;
+  }
 }
 
 .notifications-dropdown.show {
@@ -361,10 +369,11 @@
   border-bottom: 1px solid var(--border-color);
   font-weight: 700;
   font-size: 0.9rem;
+  background: var(--surface-raised);
 }
 
 .notifications-list {
-  max-height: 360px;
+  max-height: 380px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -375,50 +384,106 @@
   border-bottom: 1px solid var(--border-subtle);
   font-size: 0.85rem;
   color: var(--text-secondary);
-  transition: background var(--transition-fast);
+  transition: background var(--transition-fast), opacity var(--transition-fast);
   display: flex;
   gap: 12px;
   align-items: center;
+  text-decoration: none;
+  min-height: 62px;
+  position: relative;
 }
 
 .notification-item:hover {
   background: var(--surface-hover);
 }
 
+.notification-item.notification-item-unread {
+  background: rgba(16, 185, 129, 0.05);
+}
+
+.notification-item.notification-item-unread:hover {
+  background: rgba(16, 185, 129, 0.1);
+}
+
 .notification-item.notification-item-read {
   opacity: 0.65;
 }
 
+.notification-unread-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-color);
+  flex-shrink: 0;
+  margin-left: auto;
+  box-shadow: 0 0 6px var(--accent-glow);
+}
+
 .notification-empty {
-  padding: 28px 16px;
+  padding: 32px 20px;
   text-align: center;
   color: var(--text-muted);
   font-size: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.notification-empty svg {
+  width: 32px;
+  height: 32px;
+  color: var(--text-muted);
+  opacity: 0.5;
+  margin-bottom: 4px;
+}
+
+.notification-empty-title {
+  font-weight: 600;
+  font-size: 0.92rem;
+  color: var(--text-main);
+}
+
+.notification-empty-desc {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+  max-width: 240px;
 }
 
 .notification-poster {
-  width: 38px;
-  height: 52px;
+  width: 40px;
+  height: 56px;
   object-fit: cover;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
 }
 
 .notification-info {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
 }
 
 .notification-title {
   font-weight: 600;
   color: var(--text-main);
   font-size: 0.88rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .notification-ep {
   font-size: 0.78rem;
   color: var(--accent-color);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .notification-time {
@@ -462,7 +527,7 @@
 .user-avatar-initial {
   width: 28px;
   height: 28px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-control);
   background: var(--accent-color);
   color: #080A10;
   display: flex;
@@ -490,6 +555,11 @@
 
 .user-dropdown-card.show {
   display: flex;
+}
+
+/* display:flex above would otherwise show items that start hidden (e.g. "Instalar en este equipo") */
+.user-dropdown-item[hidden] {
+  display: none;
 }
 
 .user-dropdown-item {
@@ -558,11 +628,10 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 16px;
-  margin-bottom: 28px;
-  background: var(--surface-color);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-card);
-  padding: 24px;
+  /* Same plain page heading as the calendar */
+  margin-bottom: 24px;
+  padding: 8px 0 20px;
+  border-bottom: 1px solid var(--border-color);
 }
 
 .view-header h1 {
@@ -582,12 +651,11 @@
   margin: 0;
 }
 
+/* Page heading, not a tinted card: title + intro over a hairline, like the catalogue filters */
 .calendar-header-banner {
-  margin-bottom: 28px;
-  background: linear-gradient(135deg, var(--accent-soft) 0%, var(--accent-secondary-soft) 100%);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-card);
-  padding: 24px;
+  margin-bottom: 24px;
+  padding: 8px 0 20px;
+  border-bottom: 1px solid var(--border-color);
   display: flex;
   align-items: center;
   justify-content: space-between;

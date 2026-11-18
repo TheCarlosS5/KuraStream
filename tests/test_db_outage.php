@@ -13,13 +13,88 @@ $sock = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
 $port = (int)substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
 fclose($sock);
 
-$env = ['PATH' => getenv('PATH'), 'JWT_SECRET' => bin2hex(random_bytes(32)), 'DB_HOST' => '127.0.0.1', 'DB_PORT' => '1',
-    'DB_NAME' => 'x', 'DB_USER' => 'kurastream', 'DB_PASS' => $secret, 'HOME' => sys_get_temp_dir()];
-$server = proc_open([PHP_BINARY, '-S', "127.0.0.1:$port", $root . '/php_backend/router.php'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, $root, $env);
-register_shutdown_function(function () use ($server) { if (is_resource($server)) { proc_terminate($server); } });
+$iniPath = PHP_OS_FAMILY === 'Windows'
+    ? $root . DIRECTORY_SEPARATOR . 'php.ini'
+    : (php_ini_loaded_file() ?: null);
+$extDir = null;
+$candidates = [
+    ini_get('extension_dir'),
+    dirname(PHP_BINARY) . DIRECTORY_SEPARATOR . 'ext',
+    $root . DIRECTORY_SEPARATOR . '.tools' . DIRECTORY_SEPARATOR . 'php' . DIRECTORY_SEPARATOR . 'ext',
+];
+foreach ($candidates as $c) {
+    if (!empty($c) && is_dir($c)) {
+        $extDir = realpath($c) ?: $c;
+        break;
+    }
+}
+
+$cmd = [PHP_BINARY];
+if ($extDir !== null) {
+    $cmd[] = '-d';
+    $cmd[] = "extension_dir={$extDir}";
+}
+if ($iniPath !== null && is_file($iniPath)) {
+    $cmd[] = '-c';
+    $cmd[] = $iniPath;
+} elseif ($extDir !== null) {
+    $needed = array_unique(array_merge(['pdo_mysql', 'curl', 'mbstring', 'fileinfo', 'pdo_sqlite', 'openssl', 'sqlite3'], get_loaded_extensions()));
+    foreach ($needed as $ext) {
+        $dll = $extDir . DIRECTORY_SEPARATOR . (PHP_OS_FAMILY === 'Windows' ? "php_{$ext}.dll" : "{$ext}.so");
+        if (file_exists($dll)) {
+            $cmd[] = '-d';
+            $cmd[] = "extension={$ext}";
+        }
+    }
+}
+$cmd[] = '-S';
+$cmd[] = "127.0.0.1:$port";
+$cmd[] = $root . '/php_backend/router.php';
+
+$env = array_merge(getenv(), [
+    'PATH' => getenv('PATH') ?: '',
+    'JWT_SECRET' => bin2hex(random_bytes(32)),
+    'DB_HOST' => '127.0.0.1',
+    'DB_PORT' => '1',
+    'DB_NAME' => 'x',
+    'DB_USER' => 'kurastream',
+    'DB_PASS' => $secret,
+    'HOME' => sys_get_temp_dir(),
+]);
+if (PHP_OS_FAMILY === 'Windows') {
+    foreach (['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'SYSTEMDRIVE'] as $k) {
+        $val = getenv($k);
+        if ($val !== false && !isset($env[$k])) {
+            $env[$k] = $val;
+        }
+    }
+}
+
+$errLog = tempnam(sys_get_temp_dir(), 'kura_outage_err_');
+$server = proc_open($cmd, [1 => ['file', (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null'), 'w'], 2 => ['file', $errLog, 'w']], $pipes, $root, $env);
+register_shutdown_function(function () use ($server, $errLog) {
+    if (is_resource($server)) {
+        proc_terminate($server);
+        proc_close($server);
+    }
+    if (is_file($errLog)) {
+        @unlink($errLog);
+    }
+});
+$up = false;
 for ($i = 0; $i < 50; $i++) {
-    if (@fsockopen('127.0.0.1', $port, $e, $s, 0.2)) break;
+    $fp = @fsockopen('127.0.0.1', $port, $e, $s, 0.2);
+    if ($fp !== false) {
+        fclose($fp);
+        $up = true;
+        break;
+    }
     usleep(100000);
+}
+if (!$up) {
+    $diag = is_file($errLog) ? (string)@file_get_contents($errLog) : '';
+    $diagSanitized = str_replace($secret, '[REDACTED]', $diag);
+    assert($up, "Built-in server did not start: $diagSanitized");
 }
 
 function outage_get(int $port, string $method, string $uri): array {
@@ -35,7 +110,7 @@ function outage_get(int $port, string $method, string $uri): array {
 $health = json_decode($body, true);
 assert($code === 503 && ($health['status'] ?? '') === 'degraded' && ($health['database'] ?? '') === 'disconnected', "/api/health describes the outage (got $code $body)");
 
-foreach ([['GET', '/api/shows'], ['POST', '/api/login'], ['GET', '/api/history']] as [$m, $u]) {
+foreach ([['GET', '/api/shows'], ['POST', '/api/login'], ['GET', '/api/calendar'], ['GET', '/api/history']] as [$m, $u]) {
     [$code, $headers, $body] = outage_get($port, $m, $u);
     $j = json_decode($body, true) ?: [];
     // Some routes refuse an anonymous caller before touching the database (401): fine. A 500 is not.
@@ -49,5 +124,9 @@ foreach ([['GET', '/api/shows'], ['POST', '/api/login'], ['GET', '/api/history']
     }
 }
 proc_terminate($server);
+proc_close($server);
+if (is_file($errLog)) {
+    @unlink($errLog);
+}
 echo "✓ Database down: 503 + readable message + Retry-After, health says degraded, nothing leaks OK\n";
 echo "Database outage behaviour test passed!\n";

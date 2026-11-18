@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.kurastream.app.R
+import com.kurastream.app.core.designsystem.component.KuraBrandHeader
 import com.kurastream.app.core.designsystem.component.KuraButton
 import com.kurastream.app.core.designsystem.component.KuraOutlinedButton
 import com.kurastream.app.core.designsystem.component.KuraTopBar
@@ -86,37 +87,11 @@ fun ServerSetupScreen(
             ) {
                 Spacer(modifier = Modifier.height(KuraDimens.Space8))
 
-                // Icon Header
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(KuraShapes.Modal)
-                        .background(KuraColors.SurfaceRaised)
-                        .border(1.dp, KuraColors.Border, KuraShapes.Modal),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Dns,
-                        contentDescription = null,
-                        tint = KuraColors.Primary,
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(KuraDimens.Space4))
-
-                Text(
-                    text = "Conecta con tu servidor",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = KuraColors.TextMain,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Text(
-                    text = "Introduce la IP o dominio de tu instancia KuraStream",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = KuraColors.TextSecondary,
-                    modifier = Modifier.padding(top = KuraDimens.Space1)
+                // Brand Header with Emblem Logo
+                KuraBrandHeader(
+                    badgeSize = 64.dp,
+                    title = "Conecta con tu servidor",
+                    subtitle = "Introduce la IP o dominio de tu instancia KuraStream"
                 )
 
                 Spacer(modifier = Modifier.height(KuraDimens.Space6))

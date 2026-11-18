@@ -15,16 +15,55 @@ function sc_rm(string $p): void {
     @rmdir($p);
 }
 
+function sc_redact_secrets(string $msg): string {
+    $secrets = array_filter([
+        getenv('JWT_SECRET') ?: (defined('JWT_SECRET') ? JWT_SECRET : null),
+        getenv('DB_PASS') ?: (defined('DB_PASS') ? DB_PASS : null),
+        getenv('DB_USER') ?: (defined('DB_USER') ? DB_USER : null),
+    ], fn($s) => is_string($s) && strlen(trim($s)) > 0);
+    foreach ($secrets as $secret) {
+        $msg = str_replace($secret, '[REDACTED]', $msg);
+    }
+    return $msg;
+}
+
 /** Runs PHP code in a child that shares this test's environment; returns the process (stdout piped). */
 function sc_child(string $code, array $env = []): array {
-    $proc = proc_open([PHP_BINARY, '-r', $code], [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, array_merge(getenv(), $env));
+    $phpBin = PHP_BINARY ?: 'php';
+    $args = [$phpBin];
+    $loadedIni = php_ini_loaded_file();
+    if ($loadedIni) {
+        $args[] = '-c';
+        $args[] = $loadedIni;
+    } else {
+        $repoIni = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'php.ini';
+        if (PHP_OS_FAMILY === 'Windows' && is_file($repoIni)) {
+            $args[] = '-c';
+            $args[] = $repoIni;
+        }
+    }
+    if ((int)ini_get('zend.assertions') === 1) {
+        $args[] = '-d';
+        $args[] = 'zend.assertions=1';
+        $args[] = '-d';
+        $args[] = 'assert.exception=1';
+    }
+    $args[] = '-r';
+    $args[] = $code;
+    $proc = proc_open($args, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, array_merge(getenv(), $env));
     return [$proc, $pipes];
 }
 function sc_wait(array $child): string {
-    $out = stream_get_contents($child[1][1]);
+    $out = (string)stream_get_contents($child[1][1]);
+    $err = (string)stream_get_contents($child[1][2]);
     fclose($child[1][1]);
-    proc_close($child[0]);
-    return (string)$out;
+    fclose($child[1][2]);
+    $code = proc_close($child[0]);
+    if ($code !== 0 || ($out === '' && $err !== '')) {
+        $safeErr = sc_redact_secrets($err);
+        fwrite(STDERR, "[subprocess exit $code] $safeErr\n");
+    }
+    return $out;
 }
 
 try {
@@ -50,6 +89,32 @@ try {
     assert(!is_file(SubtitleCache::trackCacheFile($video, 99, 99)) && glob(SubtitleCache::dir() . '/*.part') === [], 'and nothing is cached for it');
 
     // 3. A killed (timed-out) ffmpeg that already wrote some output must not poison the cache
+    $fakePhp = "$work/bin/fake_ffmpeg.php";
+    file_put_contents($fakePhp, <<<'PHP'
+<?php
+$log = getenv('FAKE_LOG') ?: (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null');
+$out = end($argv);
+file_put_contents($log, sprintf("start %.6F\n", microtime(true)), FILE_APPEND);
+if (is_string($out) && str_ends_with($out, '.part')) {
+    file_put_contents($out, "[Script Info]\n");
+}
+$sleep = (float)(getenv('FAKE_SLEEP') ?: 30);
+if ($sleep > 0) {
+    $deadline = microtime(true) + $sleep;
+    while (microtime(true) < $deadline) {
+        if (@fwrite(STDOUT, ".\n") === false) break;
+        usleep(20000);
+    }
+}
+if (getenv('FAKE_COMPLETE')) {
+    if (is_string($out) && str_ends_with($out, '.part')) {
+        file_put_contents($out, "Dialogue: complete\n", FILE_APPEND);
+    }
+}
+file_put_contents($log, sprintf("end %.6F\n", microtime(true)), FILE_APPEND);
+exit(0);
+PHP);
+
     $fake = "$work/bin/ffmpeg";
     file_put_contents($fake, <<<'SH'
 #!/bin/bash
@@ -64,8 +129,16 @@ echo "end $(date +%s.%N)" >> "$LOG"
 exit 0
 SH);
     chmod($fake, 0755);
+
+    if (PHP_OS_FAMILY === 'Windows') {
+        $phpBin = PHP_BINARY;
+        file_put_contents("$work/bin/ffmpeg.bat", "@\"$phpBin\" \"$fakePhp\" %*\r\n");
+        file_put_contents("$work/bin/ffmpeg.cmd", "@\"$phpBin\" \"$fakePhp\" %*\r\n");
+    }
+
     $realPath = getenv('PATH');
-    putenv("PATH=$work/bin:$realPath");
+    $pathSep = PATH_SEPARATOR;
+    putenv("PATH=$work/bin{$pathSep}$realPath");
     putenv('FAKE_SLEEP=30');
     $t0 = microtime(true);
     assert(SubtitleCache::ensureTrack("$work/episode.mkv", 5, 5, 1) === null, 'a timed-out extraction fails');
@@ -77,7 +150,7 @@ SH);
     // 4. Concurrent requests for the same track run ffmpeg once; different tracks respect SUBTITLE_MAX_PROCS=1
     $log = "$work/ffmpeg.log";
     @unlink($log);
-    $env = ['FAKE_LOG' => $log, 'FAKE_SLEEP' => '1', 'FAKE_COMPLETE' => '1', 'SUBTITLE_MAX_PROCS' => '1', 'PATH' => "$work/bin:$realPath"];
+    $env = ['FAKE_LOG' => $log, 'FAKE_SLEEP' => '1', 'FAKE_COMPLETE' => '1', 'SUBTITLE_MAX_PROCS' => '1', 'PATH' => "$work/bin{$pathSep}$realPath"];
     $code = fn(int $idx) => 'define("TESTING_MODE", true); require ' . var_export(__DIR__ . '/../php_backend/services/SubtitleCache.php', true)
         . '; $f = SubtitleCache::ensureTrack(' . var_export($video, true) . ', ' . $idx . ', ' . $idx . ', 20); echo $f === null ? "NULL" : "OK";';
     $same = [sc_child($code(7), $env), sc_child($code(7), $env), sc_child($code(7), $env)];
@@ -126,6 +199,89 @@ SH);
     $again = SubtitleCache::prepareEpisode($ep);
     assert($again['failed'] === 0, 'running it again is harmless');
     echo "✓ Fonts and episode preparation OK\n";
+
+    // 7. Embedded font cache invalidation after media replacement (same path, changed name/bytes, same mtime different size, reuse, timeout)
+    $repVideo = "$work/rep_episode.mkv";
+    $makeMkvWithFont = function (string $fontName, string $fontBytes, ?int $forceMtime = null) use ($work, $repVideo): void {
+        $fontPath = "$work/$fontName";
+        file_put_contents($fontPath, $fontBytes);
+        $mimetype = str_ends_with(strtolower($fontName), '.otf') ? 'application/x-font-opentype' : 'application/x-truetype-font';
+        $cmd = sprintf('%s -nostdin -y -v error -f lavfi -i color=size=32x32:duration=0.2 -c:v libx264 -attach %s -metadata:s:t mimetype=%s %s 2>&1',
+            FfmpegScanner::ffmpegBin(), escapeshellarg($fontPath), escapeshellarg($mimetype), escapeshellarg($repVideo));
+        exec($cmd, $out, $code);
+        assert($code === 0 && is_file($repVideo), 'ffmpeg must build replacement fixture: ' . implode("\n", $out));
+        if ($forceMtime !== null) {
+            touch($repVideo, $forceMtime);
+        }
+        clearstatcache(true, $repVideo);
+    };
+
+    // 7a. Initial extraction
+    $makeMkvWithFont('FontAlpha.ttf', str_repeat('A', 2048), time() - 60);
+    $dir1 = SubtitleCache::fontsDir($repVideo);
+    assert(!SubtitleCache::fontsReady($repVideo), 'fonts not ready before initial extraction');
+    $fonts1 = SubtitleCache::ensureFonts($repVideo);
+    assert($fonts1 === ['FontAlpha.ttf'] && SubtitleCache::fontsReady($repVideo), 'initial font extracted: ' . json_encode($fonts1));
+    assert(file_get_contents("$dir1/FontAlpha.ttf") === str_repeat('A', 2048), 'initial font content matches');
+
+    // 7b. Unchanged source reuse
+    $fontMtime = filemtime("$dir1/FontAlpha.ttf");
+    assert(SubtitleCache::fontsDir($repVideo) === $dir1, 'fontsDir unchanged for same source');
+    assert(SubtitleCache::fontsReady($repVideo), 'fontsReady true for unchanged source');
+    $fontsReuse = SubtitleCache::ensureFonts($repVideo);
+    assert($fontsReuse === ['FontAlpha.ttf'], 'ensureFonts returns cached list without extraction');
+    assert(filemtime("$dir1/FontAlpha.ttf") === $fontMtime, 'cached font file reused without modification');
+
+    // 7c. Replacement at same path with changed attachment name
+    $makeMkvWithFont('FontBeta.otf', str_repeat('B', 3072), time() - 30);
+    $dir2 = SubtitleCache::fontsDir($repVideo);
+    assert($dir2 !== $dir1, "fontsDir must change after media replacement (dir1: $dir1, dir2: $dir2)");
+    assert(!SubtitleCache::fontsReady($repVideo), 'fontsReady must be false before extracting replaced media');
+    $fonts2 = SubtitleCache::ensureFonts($repVideo);
+    assert($fonts2 === ['FontBeta.otf'], 'new font name extracted: ' . json_encode($fonts2));
+    assert(SubtitleCache::fontsReady($repVideo), 'fontsReady true after extraction of replacement');
+    assert(is_file("$dir2/FontBeta.otf") && !is_file("$dir2/FontAlpha.ttf"), 'new font directory contains only new font');
+    assert(file_get_contents("$dir2/FontBeta.otf") === str_repeat('B', 3072), 'new font content matches');
+
+    // 7d. Replacement at same path with SAME attachment name but CHANGED bytes
+    $makeMkvWithFont('FontBeta.otf', str_repeat('C', 5120), time() - 10);
+    $dir3 = SubtitleCache::fontsDir($repVideo);
+    assert($dir3 !== $dir2 && $dir3 !== $dir1, 'fontsDir must change when source video size/mtime change');
+    assert(!SubtitleCache::fontsReady($repVideo), 'fontsReady must be false before extracting updated font bytes');
+    $fonts3 = SubtitleCache::ensureFonts($repVideo);
+    assert($fonts3 === ['FontBeta.otf'], 'same font name extracted from updated MKV');
+    assert(file_get_contents("$dir3/FontBeta.otf") === str_repeat('C', 5120), 'font bytes in cache must match updated replacement bytes');
+
+    // 7e. Replacement with SAME mtime but CHANGED size
+    $fixedMtime = time() + 10;
+    $makeMkvWithFont('Gamma.ttf', str_repeat('G', 1024), $fixedMtime);
+    $dir4 = SubtitleCache::fontsDir($repVideo);
+    $fonts4 = SubtitleCache::ensureFonts($repVideo);
+    assert($fonts4 === ['Gamma.ttf'], 'Gamma.ttf extracted');
+    // Replace with different size font in MKV, keeping exact same mtime:
+    $makeMkvWithFont('Gamma.ttf', str_repeat('H', 8192), $fixedMtime);
+    $dir5 = SubtitleCache::fontsDir($repVideo);
+    assert($dir5 !== $dir4, 'fontsDir must change when file size changes even if mtime is identical');
+    assert(!SubtitleCache::fontsReady($repVideo), 'fontsReady must be false when size changes with same mtime');
+    $fonts5 = SubtitleCache::ensureFonts($repVideo);
+    assert(file_get_contents("$dir5/Gamma.ttf") === str_repeat('H', 8192), 'updated size content extracted');
+
+    // 7f. Timeout safety: no partial files accepted on timeout
+    putenv("PATH=$work/bin{$pathSep}$realPath");
+    putenv('FAKE_SLEEP=30');
+    touch($repVideo, time() + 25);
+    clearstatcache(true, $repVideo);
+    $dirTimeout = SubtitleCache::fontsDir($repVideo);
+    assert(!SubtitleCache::fontsReady($repVideo), 'fontsReady false before timeout extraction');
+    $toFonts = SubtitleCache::ensureFonts($repVideo, 1);
+    assert($toFonts === [], 'timed-out font extraction returns empty array');
+    assert(!SubtitleCache::fontsReady($repVideo), 'timed-out font extraction is not marked ready');
+    assert(!is_file("$dirTimeout/.complete"), 'complete marker is never written on timeout');
+    assert(glob("$dirTimeout/*.{ttf,otf,woff,woff2,TTF,OTF}", GLOB_BRACE) === [], 'no partial font files accepted on timeout');
+    assert(glob(SubtitleCache::dir() . '/fonts/*.tmp') === [], 'no temp directories left after timeout');
+    putenv("PATH=$realPath");
+
+    echo "✓ Font replacement invalidation and metadata versioning OK\n";
 } finally {
     sc_rm($work);
 }

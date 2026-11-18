@@ -266,30 +266,45 @@
     padding: 0 14px;
   }
 
-  /* Filter chips: one swipeable row per group instead of half a screen of wrapped pills */
+  /* Filter toolbar: clean single swipeable row on mobile */
   .catalog-toolbar {
-    padding: 12px;
+    padding: 0 0 12px 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .catalog-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .catalog-toolbar-inner {
+    flex-wrap: nowrap;
+    width: max-content;
+    min-width: 100%;
+    gap: 12px;
+  }
+
+  .catalog-status-group,
+  .catalog-dropdowns-group {
+    flex-shrink: 0;
+  }
+
+  .catalog-dropdowns-group {
+    margin-left: 0;
   }
 
   .filter-chip-group,
   .filter-sort-group,
   .genre-pill-rail {
     flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    max-width: 100%;
-  }
-
-  .filter-chip-group::-webkit-scrollbar,
-  .filter-sort-group::-webkit-scrollbar,
-  .genre-pill-rail::-webkit-scrollbar {
-    display: none;
+    overflow: visible;
   }
 
   .filter-chip,
   .sort-chip,
-  .genre-pill {
+  .genre-pill,
+  .catalog-select-wrapper {
     flex-shrink: 0;
   }
 
@@ -340,10 +355,12 @@ html.perf-lite *::after {
 
 html.perf-lite .app-header { background: var(--bg-color); }
 html.perf-lite .pin-modal-overlay { background: rgba(8, 10, 16, 0.95); }
+html.perf-lite[data-theme="light"] .pin-modal-overlay { background: rgba(248, 250, 252, 0.96); }
 html.perf-lite .detail-audio-preferences { background: var(--surface-color); }
 html.perf-lite .center-action-btn { background: rgba(23, 33, 49, 0.95); }
 html.perf-lite .center-action-btn:hover { background: var(--accent-color); }
 html.perf-lite .tracks-modal-container { background: rgba(0, 0, 0, 0.9); }
+html.perf-lite .detail-ambient-bg::before { display: none !important; }
 
 html.perf-lite .airing-pulse-dot,
 html.perf-lite .skeleton {

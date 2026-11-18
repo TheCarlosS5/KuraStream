@@ -4,12 +4,13 @@
  */
 
 import { AuthManager } from './core/auth.js';
+import { ThemeManager } from './core/theme.js';
 import { fetchJson, loadErrorState } from './core/http.js';
 import { readLanguagePrefs } from './player/tracks.js';
 import { initDialogs } from './core/dialogs.js';
 import { appState } from './core/state.js';
 import { playerController } from './features/player/player_controller.js';
-import { initPlayer, destroyPlayer, getActiveEpisodeId, getShowIdFromEpisodeId, orderEpisodes } from '../player.js?v=2026.10.05-security';
+import { initPlayer, destroyPlayer, getActiveEpisodeId, getShowIdFromEpisodeId, orderEpisodes } from '../player.js?v=2026.11.17-station-playback';
 import { partyManager } from './modules/party.js';
 import { updateActiveNavHighlight, initHeaderDropdowns, initAdminSidebar, stopAdminPolling } from './modules/navigation.js';
 import { initCardPopovers } from './modules/card_popover_preview.js';
@@ -19,8 +20,15 @@ import { mountHeroCarousel, pickHeroShows } from './modules/hero_carousel.js';
 // Cache for calendar day items
 export let calendarDataCache = {};
 export let currentShowEpisodes = [];
+export let currentShowProgressMap = {};
+export let currentShowObj = null;
+export let currentSelectedSeason = null;
+export let currentShowSeasons = {};
 export let mylistSortValue = 'recent';
 export let currentView = '';
+export const revealedEpisodeIds = new Set();
+let profileHistoryShowIds = null;
+let profileHistoryLoadedKey = null;
 
 // -------------------------------------------------------------
 // Security & Formatting Utilities
@@ -49,6 +57,7 @@ export function escapeHtmlAttribute(value) {
 // Bumped on every route change. A view that awaits the network compares it afterwards and stops when the person
 // has already moved on, so a slow answer for show A can no longer paint over show B.
 let navigationGeneration = 0;
+let activeFavoriteRequestId = 0;
 
 // One catalogue request shared by every view that needs the list (home, genres, "popular", avatar picker): it used
 // to be fetched again, and parsed again, in seven places. Cached for 30 s per signed-in token; the server also
@@ -111,14 +120,23 @@ export function applyDynamicBackgrounds(root) {
 
 // Broken artwork (404, deleted file) falls back to a placeholder instead of showing alt text
 // over the card badges. Capture phase because 'error' does not bubble.
-document.addEventListener('error', (event) => {
+export function handleArtworkError(event) {
   const img = event.target;
   if (!(img instanceof HTMLImageElement)) return;
-  const fallback = img.dataset.fallbackSrc;
-  if (fallback && !img.src.endsWith(fallback)) {
-    img.src = fallback;
+  const poster = img.getAttribute('data-poster-fallback');
+  if (poster) {
+    img.removeAttribute('data-poster-fallback');
+    img.classList.add('is-poster-backdrop');
+    img.closest('.billboard-hero')?.classList.add('hero-poster-backdrop');
+    img.src = poster;
+    return;
   }
-}, true);
+  const fallback = img.dataset.fallbackSrc;
+  if (!fallback) return;
+  const resolvedFallback = new URL(fallback, document.baseURI).href;
+  if (img.src !== resolvedFallback) img.src = fallback;
+}
+document.addEventListener('error', handleArtworkError, true);
 
 export function catalogueImageUrl(value) {
   const url = String(value ?? '').trim();
@@ -227,32 +245,11 @@ export function renderAuthState() {
           }
         }
       } else {
-        if (userProfileName) userProfileName.textContent = user.username || 'Usuario';
+        if (userProfileName) userProfileName.textContent = `${user.username || 'Usuario'} (sin perfil)`;
         if (userAvatarInitial) {
           userAvatarInitial.style.backgroundImage = 'none';
           userAvatarInitial.textContent = (user.username || 'U')[0].toUpperCase();
-        }
-
-        // Auto-select default profile if authenticated but no active profile in storage
-        if (!window._fetchingDefaultProfile) {
-          window._fetchingDefaultProfile = true;
-          const token = AuthManager.getToken();
-          if (token) {
-            fetch('/api/profiles', { headers: { 'Authorization': `Bearer ${token}` } })
-              .then(r => r.ok ? r.json() : [])
-              .then(profs => {
-                const list = Array.isArray(profs) ? profs : (profs.profiles || []);
-                if (list.length > 0) {
-                  AuthManager.selectProfile(list[0].id).then(() => {
-                    window._fetchingDefaultProfile = false;
-                    renderAuthState();
-                  }).catch(() => { window._fetchingDefaultProfile = false; });
-                } else {
-                  window._fetchingDefaultProfile = false;
-                }
-              })
-              .catch(() => { window._fetchingDefaultProfile = false; });
-          }
+          userAvatarInitial.title = 'Elige un perfil';
         }
       }
     }
@@ -268,9 +265,67 @@ export function renderAuthState() {
 }
 
 
+// Sign-in showcase: the library's own posters as film reels plus today's airing board.
+// Built once per page load; everything it needs is public and failures just leave it plain.
+let authShowcaseBuilt = false;
+
+async function buildAuthShowcase() {
+  const reel = document.getElementById('auth-reel');
+  if (!reel || authShowcaseBuilt) return;
+  authShowcaseBuilt = true;
+
+  let posters = [];
+  try {
+    const shows = await loadCatalog();
+    posters = shows.map(s => catalogueImageUrl(s.poster_path || '')).filter(Boolean);
+  } catch {
+    posters = [];
+  }
+  if (posters.length === 0) posters = ['/assets/illustrations/poster_placeholder.svg'];
+
+  const columns = window.matchMedia('(max-width: 860px)').matches ? 4 : 5;
+  const perColumn = 8;
+  reel.innerHTML = Array.from({ length: columns }, (_, col) => {
+    // Offset each column so neighbours never show the same poster side by side.
+    const items = Array.from({ length: perColumn }, (_, i) => posters[(col * 3 + i) % posters.length])
+      .map(src => `<img src="${escapeHtmlAttribute(src)}" alt="" loading="lazy" decoding="async" data-fallback-src="/assets/illustrations/poster_placeholder.svg">`)
+      .join('');
+    // Twice the same run: the CSS animation moves it by half for a seamless loop.
+    return `<div class="auth-reel-col"><div class="auth-reel-track">${items}${items}</div></div>`;
+  }).join('');
+
+  const board = document.getElementById('auth-board');
+  const list = document.getElementById('auth-board-list');
+  const dayLabel = document.getElementById('auth-board-day');
+  if (!board || !list) return;
+  try {
+    const res = await fetch('/api/calendar');
+    if (!res.ok) return;
+    const week = await res.json();
+    const today = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+    const items = (week && Array.isArray(week[today]) ? week[today] : []).slice(0, 6);
+    if (items.length === 0) return;
+    const now = Date.now();
+    list.innerHTML = items.map(item => {
+      const past = item.airing_at && Number(item.airing_at) * 1000 < now;
+      const episode = item.episode ? `EP ${escapeHtml(String(item.episode))}` : '';
+      return `<li${past ? ' class="is-past"' : ''}>
+        <span class="auth-board-time">${escapeHtml(calendarTime(item))}</span>
+        <span class="auth-board-title">${escapeHtml(item.title || '')}</span>
+        <span class="auth-board-ep">${episode}</span>
+      </li>`;
+    }).join('');
+    if (dayLabel) dayLabel.textContent = new Date().toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'short' });
+    board.hidden = false;
+  } catch {
+    /* no board without the schedule */
+  }
+}
+
 export function openAuthModal(mode = 'login') {
   const modal = document.getElementById('login-modal');
   if (!modal) return;
+  buildAuthShowcase();
   const title = document.getElementById('login-modal-title');
   const submitBtn = document.getElementById('login-modal-submit');
   const tabLogin = document.getElementById('tab-login');
@@ -284,7 +339,19 @@ export function openAuthModal(mode = 'login') {
     errorMsg.style.display = 'none';
   }
   if (userInput) userInput.value = '';
-  if (passInput) passInput.value = '';
+  if (passInput) {
+    passInput.value = '';
+    passInput.type = 'password';
+  }
+  const passToggle = document.getElementById('login-password-toggle');
+  if (passToggle) {
+    passToggle.setAttribute('aria-label', 'Mostrar contraseña');
+    passToggle.setAttribute('title', 'Mostrar contraseña');
+    passToggle.innerHTML = '<i data-lucide="eye" id="login-password-eye"></i>';
+    if (typeof lucide !== 'undefined' && typeof lucide.createIcons === 'function') {
+      lucide.createIcons();
+    }
+  }
 
   modal.dataset.mode = (mode === 'register') ? 'register' : (mode === 'admin' ? 'admin' : 'login');
   // Tells the browser/password manager whether to fill a saved password or offer to save a new one.
@@ -393,16 +460,52 @@ export function setupAuthModalListeners() {
     });
   }
 
+  const passToggle = document.getElementById('login-password-toggle');
+  if (passToggle && passInput) {
+    passToggle.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const isPassword = passInput.type === 'password';
+      passInput.type = isPassword ? 'text' : 'password';
+      passToggle.setAttribute('aria-label', isPassword ? 'Ocultar contraseña' : 'Mostrar contraseña');
+      passToggle.setAttribute('title', isPassword ? 'Ocultar contraseña' : 'Mostrar contraseña');
+      passToggle.innerHTML = `<i data-lucide="${isPassword ? 'eye-off' : 'eye'}"></i>`;
+      if (typeof lucide !== 'undefined' && typeof lucide.createIcons === 'function') {
+        lucide.createIcons();
+      }
+      passInput.focus();
+    });
+  }
+
   const handleAuthSubmit = async () => {
     const username = userInput ? userInput.value.trim() : '';
     const password = passInput ? passInput.value : '';
     const mode = modal ? modal.dataset.mode : 'login';
 
-    if (!username || !password) {
+    if (!username) {
       if (errorMsg) {
-        errorMsg.textContent = 'Por favor introduce usuario y contraseña';
+        errorMsg.textContent = 'Por favor introduce tu nombre de usuario';
         errorMsg.style.display = 'block';
       }
+      if (userInput) userInput.focus();
+      return;
+    }
+
+    if (!password) {
+      if (errorMsg) {
+        errorMsg.textContent = 'Por favor introduce tu contraseña';
+        errorMsg.style.display = 'block';
+      }
+      if (passInput) passInput.focus();
+      return;
+    }
+
+    if (mode === 'register' && password.length < 8) {
+      if (errorMsg) {
+        errorMsg.textContent = 'La contraseña debe tener al menos 8 caracteres';
+        errorMsg.style.display = 'block';
+      }
+      if (passInput) passInput.focus();
       return;
     }
 
@@ -425,11 +528,8 @@ export function setupAuthModalListeners() {
         closeAuthModal();
         renderAuthState();
         showToast('Sesión iniciada con éxito');
-        if (mode === 'admin' || AuthManager.isAdmin()) {
-          window.location.hash = '#/admin';
-        } else if (!AuthManager.getActiveProfile()) {
-          window.location.hash = '#/profiles';
-        }
+        // Always pass through profile picker after login so user chooses who is watching
+        window.location.hash = '#/profiles';
       }
     } catch (err) {
       if (errorMsg) {
@@ -466,6 +566,20 @@ export function setupAuthModalListeners() {
 // Catalogue & Media Presentation Renderers
 // -------------------------------------------------------------
 
+// Options for renderEpisodeList from the show being shown (movies render as one "Película" row).
+function episodeListOptions(show) {
+  return show && show.media_type === 'movie' ? { movie: true, movieTitle: show.title || '' } : {};
+}
+
+export function refreshCurrentEpisodeList() {
+  const container = (typeof document !== 'undefined' && typeof document.getElementById === 'function') ? document.getElementById('episodes-list') : null;
+  if (container && currentShowSeasons && currentSelectedSeason) {
+    const list = currentShowSeasons[currentSelectedSeason] || currentShowEpisodes || [];
+    const poster = (typeof currentShowObj !== 'undefined' && currentShowObj?.poster_path) || '';
+    renderEpisodeList(list, container, poster, currentShowProgressMap, episodeListOptions(typeof currentShowObj !== 'undefined' ? currentShowObj : null));
+  }
+}
+
 export function setupCatalogueActions() {
   const activate = target => {
     const card = target.closest('[data-catalogue-route], .episode-item[data-episode-id]');
@@ -486,8 +600,33 @@ export function setupCatalogueActions() {
     }
   };
 
-  document.addEventListener('click', event => activate(event.target));
+  document.addEventListener('click', event => {
+    if (event.target && (event.target.tagName === 'SUMMARY' || event.target.tagName === 'DETAILS')) return;
+    // closest(): a click on the Lucide SVG path inside the button must still reveal.
+    const revealTarget = typeof event.target?.closest === 'function' ? event.target.closest('[data-reveal-episode-id]') : null;
+    if (revealTarget && revealTarget.dataset && revealTarget.dataset.revealEpisodeId) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof revealedEpisodeIds !== 'undefined') {
+        revealedEpisodeIds.add(String(revealTarget.dataset.revealEpisodeId));
+      }
+      if (typeof refreshCurrentEpisodeList === 'function') {
+        refreshCurrentEpisodeList();
+      }
+      return;
+    }
+    activate(event.target);
+  });
   document.addEventListener('keydown', event => {
+    if ((event.key === 'Enter' || event.key === ' ') && event.target && event.target.dataset && event.target.dataset.revealEpisodeId) {
+      event.preventDefault();
+      if (typeof revealedEpisodeIds !== 'undefined') {
+        revealedEpisodeIds.add(String(event.target.dataset.revealEpisodeId));
+      }
+      if (typeof refreshCurrentEpisodeList === 'function') {
+        refreshCurrentEpisodeList();
+      }
+      return;
+    }
     if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[role="link"][data-catalogue-route], [role="button"][data-episode-id]')) {
       event.preventDefault();
       activate(event.target);
@@ -497,8 +636,12 @@ export function setupCatalogueActions() {
 
 export function renderBillboardHero(featuredShow, index = 0, resume = null) {
   if (!featuredShow) return '';
+  const hasBackdrop = Boolean(featuredShow.backdrop_path);
+  const posterUrl = catalogueImageUrl(featuredShow.poster_path || '') || '';
   const rawBg = featuredShow.backdrop_path || featuredShow.poster_path || '';
   const bgUrl = catalogueImageUrl(rawBg) || '/assets/illustrations/backdrop_placeholder.svg';
+  const isPosterBackdrop = !hasBackdrop && Boolean(posterUrl);
+  const bgClass = `billboard-hero-background${isPosterBackdrop ? ' is-poster-backdrop' : ''}`;
   const rating = (featuredShow.rating && Number(featuredShow.rating) > 0) ? Number(featuredShow.rating).toFixed(1) : 'N/A';
   const year = featuredShow.year ? String(featuredShow.year) : 'N/A';
   // Every title here is animated, so TMDB's "Animación" only takes room from the real genres.
@@ -512,14 +655,15 @@ export function renderBillboardHero(featuredShow, index = 0, resume = null) {
   const imgSrc = index === 0
     ? `src="${escapeHtmlAttribute(bgUrl)}" fetchpriority="high"`
     : `src="/assets/illustrations/backdrop_placeholder.svg" data-src="${escapeHtmlAttribute(bgUrl)}"`;
+  const posterFallbackAttr = hasBackdrop && posterUrl ? ` data-poster-fallback="${escapeHtmlAttribute(posterUrl)}"` : '';
   const statusBadge = featuredShow.status === 'airing'
     ? '<span class="badge-airing-neon"><span class="airing-pulse-dot"></span> EN EMISIÓN</span>'
     : '';
   const playLabel = resume ? `Continuar ${escapeHtml(resume.label)}` : 'Reproducir';
 
   return `
-    <div class="billboard-hero${index === 0 ? ' is-active' : ''}" data-index="${index}" role="group" aria-roledescription="diapositiva">
-      <img class="billboard-hero-background" ${imgSrc} alt="" data-fallback-src="/assets/illustrations/backdrop_placeholder.svg">
+    <div class="billboard-hero${index === 0 ? ' is-active' : ''}${isPosterBackdrop ? ' hero-poster-backdrop' : ''}" data-index="${index}" role="group" aria-roledescription="diapositiva">
+      <img class="${bgClass}" ${imgSrc} alt="" data-fallback-src="/assets/illustrations/backdrop_placeholder.svg"${posterFallbackAttr}>
       <div class="billboard-hero-vignette"></div>
       <div class="billboard-hero-content">
         <div class="billboard-hero-badges">
@@ -615,7 +759,9 @@ export function renderContinueWatching(continueItems) {
     const dur = item.duration > 0 ? item.duration : 0;
     const progress = item.progress_seconds || 0;
     const progressPercent = dur > 0 ? Math.min(100, Math.max(0, (progress / dur) * 100)) : 0;
-    const img = item.thumbnail_path || item.backdrop_path || item.poster_path || '';
+    // Every card here is an unfinished episode: in spoiler-free mode its own title and frame stay hidden.
+    const hideSpoilers = typeof AuthManager !== 'undefined' && typeof AuthManager.isSpoilerFree === 'function' && AuthManager.isSpoilerFree();
+    const img = (hideSpoilers ? '' : item.thumbnail_path) || item.backdrop_path || item.poster_path || '';
     const imgUrl = catalogueImageUrl(img) || '/assets/illustrations/backdrop_placeholder.svg';
     const epLabel = Number(item.season_number) > 0
       ? `T${item.season_number}:E${item.episode_number}`
@@ -626,11 +772,12 @@ export function renderContinueWatching(continueItems) {
     else if (remainingMin > 0) detail = `${remainingMin} min restantes`;
     else detail = `${Math.round(progressPercent)}% visto`;
     const subtext = `${epLabel} • ${detail}`;
+    const cardTitle = hideSpoilers ? (item.show_title || '') : `${item.show_title || ''} - ${item.episode_title || epLabel}`;
 
     return `
-      <div class="continue-watching-card" role="link" tabindex="0" data-catalogue-route="${escapeHtmlAttribute('#/player/' + encodeURIComponent(item.episode_id))}" title="${escapeHtmlAttribute(`${item.show_title || ''} - ${item.episode_title || epLabel}`)}">
+      <div class="continue-watching-card" role="link" tabindex="0" data-catalogue-route="${escapeHtmlAttribute('#/player/' + encodeURIComponent(item.episode_id))}" title="${escapeHtmlAttribute(cardTitle)}">
         <div class="continue-watching-thumb-wrapper">
-          <img class="continue-watching-thumb" src="${escapeHtmlAttribute(imgUrl)}" alt="${escapeHtmlAttribute(item.show_title || '')}" loading="lazy">
+          <img class="continue-watching-thumb" src="${escapeHtmlAttribute(imgUrl)}" alt="${escapeHtmlAttribute(item.show_title || '')}" loading="lazy" data-fallback-src="/assets/illustrations/backdrop_placeholder.svg">
           <div class="continue-watching-play-btn" aria-label="Reproducir">
             <i data-lucide="play"></i>
           </div>
@@ -651,11 +798,67 @@ export function renderContinueWatching(continueItems) {
   return `
     <section class="dashboard-section continue-watching-section">
       <h2 class="section-title">Continuar Viendo</h2>
-      <div class="continue-watching-rail">
-        ${cardsHTML}
+      <div class="rail-container">
+        <button type="button" class="rail-nav-btn rail-prev is-disabled" aria-label="Desplazar hacia la izquierda"><i data-lucide="chevron-left"></i></button>
+        <div class="continue-watching-rail content-rail">
+          ${cardsHTML}
+        </div>
+        <button type="button" class="rail-nav-btn rail-next" aria-label="Desplazar hacia la derecha"><i data-lucide="chevron-right"></i></button>
       </div>
     </section>
   `;
+}
+
+/** "Nuevos Capítulos" horizontal rail for airing or freshly updated titles. */
+export function renderNewReleases(airingShows) {
+  if (!Array.isArray(airingShows) || airingShows.length === 0) return '';
+  const cardsHTML = airingShows.map(show => createShowCardHTML(show, catalogHistoryMap)).join('');
+  return `
+    <section class="dashboard-section new-releases-section">
+      <h2 class="section-title">Nuevos Capítulos</h2>
+      <div class="rail-container">
+        <button type="button" class="rail-nav-btn rail-prev is-disabled" aria-label="Desplazar hacia la izquierda"><i data-lucide="chevron-left"></i></button>
+        <div class="content-rail new-releases-rail">
+          ${cardsHTML}
+        </div>
+        <button type="button" class="rail-nav-btn rail-next" aria-label="Desplazar hacia la derecha"><i data-lucide="chevron-right"></i></button>
+      </div>
+    </section>
+  `;
+}
+
+export async function refreshContinueWatching() {
+  const { activeUser, profileName, token, hasProfile } = getUserAndProfile();
+  if (!hasProfile) return;
+  try {
+    const histRes = await fetch(`/api/history/continue?username=${encodeURIComponent(activeUser)}&profile_name=${encodeURIComponent(profileName)}`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (!histRes.ok) return;
+    const continueItems = await histRes.json();
+    if (!Array.isArray(continueItems)) return;
+    const parent = document.getElementById('dashboard-sections');
+    if (parent) {
+      const existingSection = parent.querySelector('.continue-watching-section');
+      if (continueItems.length > 0) {
+        const newHtml = renderContinueWatching(continueItems);
+        if (existingSection) {
+          existingSection.outerHTML = newHtml;
+        } else {
+          parent.insertAdjacentHTML('afterbegin', newHtml);
+        }
+      } else if (existingSection) {
+        existingSection.remove();
+      }
+      continueItems.forEach(item => {
+        const key = String(item.show_id || '');
+        if (key && !catalogHistoryMap.has(key)) catalogHistoryMap.set(key, item);
+      });
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+  } catch (err) {
+    console.warn('Could not refresh continue watching:', err);
+  }
 }
 
 /** "Porque viste X" rows: one rail of show cards per group the server computed. */
@@ -664,8 +867,12 @@ export function renderRecommendations(groups) {
   return groups.map(group => `
     <section class="dashboard-section recommendation-section">
       <h2 class="section-title">Porque viste ${escapeHtml((group.because && group.because.title) || '')}</h2>
-      <div class="recommendation-rail">
-        ${(group.shows || []).map(show => createShowCardHTML(show)).join('')}
+      <div class="rail-container">
+        <button type="button" class="rail-nav-btn rail-prev is-disabled" aria-label="Desplazar hacia la izquierda"><i data-lucide="chevron-left"></i></button>
+        <div class="recommendation-rail content-rail">
+          ${(group.shows || []).map(show => createShowCardHTML(show, catalogHistoryMap)).join('')}
+        </div>
+        <button type="button" class="rail-nav-btn rail-next" aria-label="Desplazar hacia la derecha"><i data-lucide="chevron-right"></i></button>
       </div>
     </section>
   `).join('');
@@ -698,18 +905,32 @@ export function createShowCardHTML(show, historyMap = new Map()) {
     </div>
   ` : '';
 
+  // The hover preview reads these instead of guessing from the card's DOM.
+  const episodeCount = Number(show.episode_count) || 0;
+  const episodesLabel = show.media_type === 'movie' ? 'Película' : (episodeCount > 0 ? `${episodeCount} ${episodeCount === 1 ? 'episodio' : 'episodios'}` : '');
+  const previewData = [
+    ['title', show.title || ''],
+    ['backdrop', catalogueImageUrl(show.backdrop_path || '') || ''],
+    ['genres', show.genres || ''],
+    ['synopsis', String(show.synopsis || '').slice(0, 320)],
+    ['year', show.year || ''],
+    ['rating', show.rating || ''],
+    ['episodes', episodesLabel],
+    ['status', show.status || ''],
+  ].map(([key, value]) => `data-${key}="${escapeHtmlAttribute(String(value))}"`).join(' ');
+
   return `
-    <a class="show-card" href="${escapeHtmlAttribute('#/show/' + encodeURIComponent(show.id))}" data-catalogue-route="${escapeHtmlAttribute('#/show/' + encodeURIComponent(show.id))}">
+    <a class="show-card" href="${escapeHtmlAttribute('#/show/' + encodeURIComponent(show.id))}" data-catalogue-route="${escapeHtmlAttribute('#/show/' + encodeURIComponent(show.id))}" ${previewData}>
       <div class="card-img-wrapper">
         <img class="show-card-poster" src="${escapeHtmlAttribute(posterSrc)}" alt="${escapeHtmlAttribute(show.title)}" loading="lazy" decoding="async" data-fallback-src="/assets/illustrations/poster_placeholder.svg">
-        <div class="card-rating-badge">
+        <div class="card-rating-badge${rating === 'N/A' ? ' is-unrated' : ''}">
           <i data-lucide="star"></i>${rating}
         </div>
         ${airingBadgeHTML}
         ${progressHTML}
       </div>
       <div class="card-info">
-        <h3 class="card-title">${escapeHtml(show.title)}</h3>
+        <h3 class="card-title" title="${escapeHtmlAttribute(show.title)}">${escapeHtml(show.title)}</h3>
         <div class="card-meta">
           <span>${show.media_type === 'movie' ? 'Película' : 'Anime'}${show.year ? ` · ${escapeHtml(show.year)}` : ''}</span>
         </div>
@@ -718,17 +939,58 @@ export function createShowCardHTML(show, historyMap = new Map()) {
   `;
 }
 
-export function renderEpisodeList(epList, targetContainer, fallbackPoster = '', showProgressMap = {}) {
+/**
+ * Detects whether an episode synopsis is in English (or untranslated).
+ * Returns true if the text matches English patterns and lacks Spanish characteristics.
+ */
+export function isUntranslatedEnglishSynopsis(text) {
+  if (!text || typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  // Spanish-specific characters indicate Spanish text
+  if (/[áéíóúüñ¿¡ÁÉÍÓÚÜÑ]/i.test(trimmed)) return false;
+
+  // Common English words and indicators
+  const englishWords = /\b(?:the|and|is|are|was|were|in|at|of|to|with|for|on|that|this|it|from|by|as|an|after|before|when|her|his|their|they|she|he|who|which|about|into|over|also|how|because|but|some|all|can|could|would|should|will|has|have|had|out|up|down|only|then|them|than|much|earlier|early|very|more|most|school|student|gaming|route|wakes|wake|day|night|usual|usually)\b/gi;
+  const englishMatches = trimmed.match(englishWords) || [];
+
+  // Common Spanish stop words
+  const spanishWords = /\b(?:el|la|los|las|un|una|unos|unas|de|del|en|y|o|que|con|por|para|se|su|sus|es|al|como|pero|mas|este|esta|cuando|muy|sin|sobre|entre|hasta|desde|hacia)\b/gi;
+  const spanishMatches = trimmed.match(spanishWords) || [];
+
+  if (spanishMatches.length === 0 && englishMatches.length >= 1) {
+    return true;
+  }
+  return englishMatches.length >= 2 && englishMatches.length > spanishMatches.length;
+}
+
+// "1 h 45 min" / "24 min" for movie runtimes.
+export function formatRuntime(seconds) {
+  const totalMin = Math.round((Number(seconds) || 0) / 60);
+  if (totalMin <= 0) return '';
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h === 0) return `${m} min`;
+  return m > 0 ? `${h} h ${m} min` : `${h} h`;
+}
+
+// options.movie renders the single file of a movie as "Película" (no episode number, no synopsis:
+// the show's synopsis is already above it).
+export function renderEpisodeList(epList, targetContainer, fallbackPoster = '', showProgressMap = {}, options = {}) {
   if (!targetContainer) return;
+  const isMovie = Boolean(options && options.movie);
   if (!epList || epList.length === 0) {
-    targetContainer.innerHTML = '<div class="empty-state">No hay capítulos importados en esta temporada.</div>';
+    targetContainer.innerHTML = isMovie
+      ? '<div class="empty-state">El archivo de esta película no está en la biblioteca.</div>'
+      : '<div class="empty-state">No hay capítulos importados en esta temporada.</div>';
     return;
   }
 
+  const isSpoilerMode = !isMovie && typeof AuthManager !== 'undefined' && typeof AuthManager.isSpoilerFree === 'function' ? AuthManager.isSpoilerFree() : false;
+
   targetContainer.innerHTML = epList.map(ep => {
     const durationMin = Math.round((ep.duration || 0) / 60);
-    const thumb = ep.thumbnail_path || fallbackPoster || '';
-    const thumbSrc = catalogueImageUrl(thumb) || '/assets/illustrations/backdrop_placeholder.svg';
 
     const prog = (showProgressMap && showProgressMap[ep.id]) || {};
     const watchedSec = prog.progress_seconds ?? prog.progress ?? 0;
@@ -736,6 +998,18 @@ export function renderEpisodeList(epList, targetContainer, fallbackPoster = '', 
     const progressPercent = durSec > 0 ? Math.min(100, Math.max(0, (watchedSec / durSec) * 100)) : 0;
     const isCompleted = Boolean(prog.completed) || progressPercent >= 85;
     const isInProgress = !isCompleted && progressPercent >= 3;
+    const isRevealed = typeof revealedEpisodeIds !== 'undefined' && revealedEpisodeIds.has(String(ep.id));
+    const hideSpoilers = isSpoilerMode && !isCompleted && !isRevealed;
+
+    const thumb = (hideSpoilers ? '' : ep.thumbnail_path) || fallbackPoster || '';
+    const thumbSrc = hideSpoilers
+      ? '/assets/illustrations/backdrop_placeholder.svg'
+      : (catalogueImageUrl(thumb) || '/assets/illustrations/backdrop_placeholder.svg');
+
+    const epNumLabel = isMovie ? 'Película' : (ep.episode_number ? `Episodio ${ep.episode_number}` : 'Episodio');
+    const epDisplayTitle = hideSpoilers ? '' : (isMovie ? (options.movieTitle || ep.title || '') : (ep.title || `Capítulo ${ep.episode_number || 1}`));
+    const imgAlt = hideSpoilers ? escapeHtmlAttribute(epNumLabel) : escapeHtmlAttribute(epDisplayTitle || epNumLabel);
+    const cardAria = hideSpoilers ? escapeHtmlAttribute(epNumLabel) : escapeHtmlAttribute(epDisplayTitle ? `${epNumLabel}: ${epDisplayTitle}` : epNumLabel);
 
     const completedBadgeHTML = isCompleted ? `
       <div class="badge-visto">
@@ -749,12 +1023,51 @@ export function renderEpisodeList(epList, targetContainer, fallbackPoster = '', 
       </div>
     ` : '';
 
+    const durLabel = durationMin > 0 ? (isInProgress ? `${Math.max(1, Math.round(watchedSec / 60))}/${durationMin}m` : `${durationMin}m`) : '';
+    const durationPillHTML = durLabel ? `<div class="episode-duration-pill">${durLabel}</div>` : '';
+
+    const revealBtnHTML = hideSpoilers ? `
+      <div class="episode-reveal-wrap mt-8">
+        <button type="button" class="btn btn-secondary btn-sm btn-reveal-spoiler" data-reveal-episode-id="${escapeHtmlAttribute(ep.id)}" aria-label="Mostrar detalles de ${escapeHtmlAttribute(epNumLabel)}">
+          <i data-lucide="eye"></i> Mostrar detalles
+        </button>
+      </div>
+    ` : '';
+
+    const titleHTML = hideSpoilers ? '' : `
+      <h4 class="episode-title">${escapeHtml(epDisplayTitle)}</h4>
+    `;
+
+    let synopsisHTML = '';
+    if (isMovie) {
+      const facts = [formatRuntime(ep.duration), ep.resolution, ep.video_codec ? String(ep.video_codec).toUpperCase() : '']
+        .filter(Boolean).map(escapeHtml).join(' · ');
+      synopsisHTML = facts ? `<p class="episode-synopsis movie-facts">${facts}</p>` : '';
+    } else if (!hideSpoilers) {
+      const rawSynopsis = ep.synopsis ? String(ep.synopsis).trim() : '';
+      if (!rawSynopsis) {
+        synopsisHTML = '<p class="episode-synopsis text-muted">Sin descripción disponible.</p>';
+      } else if (isUntranslatedEnglishSynopsis(rawSynopsis)) {
+        synopsisHTML = `
+          <div class="episode-synopsis-untranslated">
+            <span class="episode-synopsis-fallback">Sin descripción en español</span>
+            <details class="episode-synopsis-details">
+              <summary class="episode-synopsis-summary">Ver en inglés</summary>
+              <p class="episode-synopsis-en">${escapeHtml(rawSynopsis)}</p>
+            </details>
+          </div>
+        `;
+      } else {
+        synopsisHTML = `<p class="episode-synopsis">${escapeHtml(rawSynopsis)}</p>`;
+      }
+    }
+
     return `
       <div class="episode-row">
-      <div class="episode-item${ep.available === false ? ' is-missing' : ''}" role="button" tabindex="0"${ep.available === false ? ' aria-disabled="true"' : ''} data-episode-id="${escapeHtmlAttribute(ep.id)}">
+      <div class="episode-item${ep.available === false ? ' is-missing' : ''}" role="button" tabindex="0"${ep.available === false ? ' aria-disabled="true"' : ''} data-episode-id="${escapeHtmlAttribute(ep.id)}" aria-label="${cardAria}">
         <div class="episode-thumbnail-container">
-          <img class="episode-thumb" src="${escapeHtmlAttribute(thumbSrc)}" alt="${escapeHtmlAttribute(ep.title || 'Episodio')}" loading="lazy">
-          ${durationMin > 0 ? `<div class="episode-duration-pill">${durationMin}m</div>` : ''}
+          <img class="episode-thumb" src="${escapeHtmlAttribute(thumbSrc)}" alt="${imgAlt}" loading="lazy" data-fallback-src="/assets/illustrations/backdrop_placeholder.svg">
+          ${durationPillHTML}
           ${completedBadgeHTML}
           ${ep.available === false ? '<div class="badge-missing">No disponible</div>' : ''}
           ${progressBarHTML}
@@ -764,13 +1077,14 @@ export function renderEpisodeList(epList, targetContainer, fallbackPoster = '', 
         </div>
         <div class="episode-info">
           <div class="episode-title-row">
-            <span class="episode-number">${ep.episode_number ? `Ep. ${escapeHtml(ep.episode_number)}` : 'Episodio'}</span>
-            <h4 class="episode-title">${escapeHtml(ep.title || `Capítulo ${ep.episode_number || 1}`)}</h4>
+            <span class="episode-number">${escapeHtml(epNumLabel)}</span>
+            ${titleHTML}
           </div>
-          <p class="episode-synopsis">${escapeHtml(ep.synopsis || 'Sin descripción disponible.')}</p>
+          ${synopsisHTML}
+          ${revealBtnHTML}
         </div>
       </div>
-      <button type="button" class="episode-mark-btn" data-mark-episode="${escapeHtmlAttribute(ep.id)}" data-watched="${isCompleted ? '1' : '0'}" aria-pressed="${isCompleted ? 'true' : 'false'}">${isCompleted ? 'Marcar como no visto' : 'Marcar como visto'}</button>
+      <button type="button" class="episode-mark-btn" data-mark-episode="${escapeHtmlAttribute(ep.id)}" data-watched="${isCompleted ? '1' : '0'}" aria-pressed="${isCompleted ? 'true' : 'false'}">${isCompleted ? (isMovie ? 'Marcar como no vista' : 'Marcar como no visto') : (isMovie ? 'Marcar como vista' : 'Marcar como visto')}</button>
       </div>
     `;
   }).join('');
@@ -798,7 +1112,8 @@ export function renderEpisodeList(epList, targetContainer, fallbackPoster = '', 
         showProgressMap[episodeId] = watched
           ? { ...(showProgressMap[episodeId] || {}), completed: true, progress_seconds: dur, duration: dur }
           : { completed: false, progress_seconds: 0, duration: dur };
-        renderEpisodeList(epList, targetContainer, fallbackPoster, showProgressMap);
+        renderEpisodeList(epList, targetContainer, fallbackPoster, showProgressMap, options);
+        window.refreshDetailPlayButton?.();
       } catch (e) {
         btn.disabled = false;
         window.showToast?.(e.message || 'No se pudo actualizar el episodio', 'error');
@@ -826,11 +1141,70 @@ export function showEpisodeDetails(episodeId) {
   const closeBtn = document.getElementById('ep-detail-close');
   const modal = document.getElementById('episode-detail-modal');
 
-  if (numberEl) {
-    numberEl.textContent = ep.season_number ? `Temporada ${ep.season_number} • Capítulo ${ep.episode_number}` : `Capítulo ${ep.episode_number}`;
-  }
-  if (titleEl) titleEl.textContent = ep.title || `Capítulo ${ep.episode_number}`;
-  if (synopsisEl) synopsisEl.textContent = ep.synopsis || 'Sin descripción disponible para este capítulo.';
+  const revealBtn = document.getElementById('ep-detail-reveal-btn');
+  const progMap = (typeof currentShowProgressMap !== 'undefined' && currentShowProgressMap) ? currentShowProgressMap : {};
+  const prog = progMap[ep.id] || {};
+  const watchedSec = prog.progress_seconds ?? prog.progress ?? 0;
+  const durSec = prog.duration || ep.duration || 0;
+  let isCompleted = Boolean(prog.completed) || (durSec > 0 && watchedSec / durSec >= 0.85);
+
+  const isSpoilerMode = typeof AuthManager !== 'undefined' && typeof AuthManager.isSpoilerFree === 'function' ? AuthManager.isSpoilerFree() : false;
+  let isRevealed = typeof revealedEpisodeIds !== 'undefined' && revealedEpisodeIds.has(String(ep.id));
+
+  const applyModalTexts = () => {
+    const hideSpoilers = isSpoilerMode && !isCompleted && !isRevealed;
+    if (numberEl) {
+      numberEl.textContent = ep.season_number ? `Temporada ${ep.season_number} • Episodio ${ep.episode_number}` : `Episodio ${ep.episode_number}`;
+    }
+    if (titleEl) {
+      titleEl.textContent = hideSpoilers ? `Episodio ${ep.episode_number || 1}` : (ep.title || `Capítulo ${ep.episode_number}`);
+      if (typeof titleEl.removeAttribute === 'function') {
+        titleEl.removeAttribute('title');
+        titleEl.removeAttribute('aria-label');
+      }
+    }
+    if (synopsisEl) {
+      if (hideSpoilers) {
+        synopsisEl.textContent = 'Detalles y descripción ocultos por el modo sin spoilers.';
+      } else {
+        const rawSynopsis = ep.synopsis ? String(ep.synopsis).trim() : '';
+        if (!rawSynopsis) {
+          synopsisEl.innerHTML = '<span class="text-muted">Sin descripción disponible para este capítulo.</span>';
+        } else if (isUntranslatedEnglishSynopsis(rawSynopsis)) {
+          synopsisEl.innerHTML = `
+            <div class="episode-synopsis-untranslated">
+              <span class="episode-synopsis-fallback">Sin descripción en español</span>
+              <details class="episode-synopsis-details mt-8">
+                <summary class="episode-synopsis-summary">Ver en inglés</summary>
+                <p class="episode-synopsis-en" style="-webkit-line-clamp: unset;">${escapeHtml(rawSynopsis)}</p>
+              </details>
+            </div>
+          `;
+        } else {
+          synopsisEl.textContent = rawSynopsis;
+        }
+      }
+      if (typeof synopsisEl.removeAttribute === 'function') {
+        synopsisEl.removeAttribute('title');
+        synopsisEl.removeAttribute('aria-label');
+      }
+    }
+    if (revealBtn) {
+      revealBtn.style.display = hideSpoilers ? 'block' : 'none';
+      revealBtn.onclick = () => {
+        isRevealed = true;
+        if (typeof revealedEpisodeIds !== 'undefined') {
+          revealedEpisodeIds.add(String(ep.id));
+        }
+        applyModalTexts();
+        if (typeof refreshCurrentEpisodeList === 'function') {
+          refreshCurrentEpisodeList();
+        }
+      };
+    }
+  };
+
+  applyModalTexts();
   if (durationEl) durationEl.textContent = `${Math.round((ep.duration || 0) / 60)} min`;
   if (resolutionEl) resolutionEl.textContent = ep.resolution || 'N/A';
   if (codecEl) codecEl.textContent = ep.video_codec || 'N/A';
@@ -1016,7 +1390,7 @@ export function showEpisodeDetails(episodeId) {
         }
       });
 
-      const prefAudio = readLanguagePrefs(typeof localStorage !== 'undefined' ? localStorage : null, typeof window !== 'undefined' ? window.userPreferences : null).audio;
+      const prefAudio = readLanguagePrefs(typeof localStorage !== 'undefined' ? localStorage : null, typeof window !== 'undefined' ? window.userPreferences : null, { audio: AuthManager.langPrefKey('audio'), sub: AuthManager.langPrefKey('sub') }).audio;
 
       const matchesLang = (trackLang, pref) => {
         if (!trackLang || !pref) return false;
@@ -1064,8 +1438,7 @@ export function showEpisodeDetails(episodeId) {
           selectedAudioTrack = trackNum;
           if (lang && lang !== 'und') {
             if (typeof localStorage !== 'undefined') {
-              localStorage.setItem('kura_pref_audio_lang', lang);
-              localStorage.setItem('kurastream_preferred_audio_language', lang);
+              localStorage.setItem(AuthManager.langPrefKey('audio'), lang);
             }
             if (typeof window !== 'undefined' && window.userPreferences) {
               window.userPreferences.preferred_audio_language = lang;
@@ -1078,6 +1451,99 @@ export function showEpisodeDetails(episodeId) {
         };
       });
     }
+  }
+
+  const watchedBtn = document.getElementById('ep-detail-watched-btn');
+  const watchedText = document.getElementById('ep-detail-watched-text');
+  const watchedIcon = document.getElementById('ep-detail-watched-icon');
+
+  const updateWatchedButtonUI = () => {
+    if (watchedText) {
+      watchedText.textContent = isCompleted ? 'Marcar como sin ver' : 'Marcar como visto';
+    }
+    if (watchedBtn) {
+      watchedBtn.title = isCompleted ? 'Marcar como sin ver' : 'Marcar como visto';
+    }
+    if (watchedIcon) {
+      if (typeof watchedIcon.setAttribute === 'function') {
+        watchedIcon.setAttribute('data-lucide', isCompleted ? 'eye-off' : 'check');
+      }
+    }
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+  };
+
+  updateWatchedButtonUI();
+
+  if (watchedBtn) {
+    watchedBtn.onclick = async () => {
+      const userSession = (typeof getUserAndProfile === 'function') ? getUserAndProfile() : { token: '', hasProfile: false };
+      const { token, hasProfile } = userSession;
+      if (!hasProfile) {
+        if (typeof showToast === 'function') showToast('Elige un perfil para guardar el progreso', 'warning');
+        return;
+      }
+      const targetCompleted = !isCompleted;
+      watchedBtn.disabled = true;
+      try {
+        const res = await fetch(`/api/progress/${encodeURIComponent(ep.id)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
+          body: JSON.stringify({ completed: targetCompleted })
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        isCompleted = targetCompleted;
+        if (targetCompleted) {
+          isRevealed = true;
+          if (typeof revealedEpisodeIds !== 'undefined') {
+            revealedEpisodeIds.add(String(ep.id));
+          }
+        }
+        applyModalTexts();
+        if (typeof currentShowProgressMap !== 'undefined' && currentShowProgressMap) {
+          if (targetCompleted) {
+            currentShowProgressMap[ep.id] = {
+              progress_seconds: ep.duration || 0,
+              duration: ep.duration || 0,
+              completed: true
+            };
+          } else {
+            delete currentShowProgressMap[ep.id];
+          }
+        }
+        if (typeof profileHistoryShowIds !== 'undefined') profileHistoryShowIds = null;
+        if (typeof profileHistoryLoadedKey !== 'undefined') profileHistoryLoadedKey = null;
+        updateWatchedButtonUI();
+        if (typeof showToast === 'function') {
+          const isMovieNow = typeof currentShowObj !== 'undefined' && currentShowObj?.media_type === 'movie';
+          showToast(isMovieNow
+            ? (targetCompleted ? 'Película marcada como vista' : 'Película marcada como sin ver')
+            : (targetCompleted ? 'Episodio marcado como visto' : 'Episodio marcado como sin ver'), 'success');
+        }
+
+        const episodesList = document.getElementById('episodes-list');
+        const seasons = (typeof currentShowSeasons !== 'undefined') ? currentShowSeasons : null;
+        const selectedSeason = (typeof currentSelectedSeason !== 'undefined') ? currentSelectedSeason : null;
+        const showObj = (typeof currentShowObj !== 'undefined') ? currentShowObj : null;
+        const allEpisodes = (typeof currentShowEpisodes !== 'undefined') ? currentShowEpisodes : [];
+        if (episodesList && seasons) {
+          const currentList = seasons[selectedSeason] || allEpisodes;
+          renderEpisodeList(currentList, episodesList, showObj?.poster_path || '', progMap, episodeListOptions(showObj));
+        }
+        if (typeof refreshContinueWatching === 'function') {
+          refreshContinueWatching();
+        }
+        window.refreshDetailPlayButton?.();
+      } catch {
+        if (typeof showToast === 'function') showToast('No se pudo actualizar el episodio', 'error');
+      } finally {
+        watchedBtn.disabled = false;
+      }
+    };
   }
 
   if (playBtn) {
@@ -1109,6 +1575,7 @@ export function showEpisodeDetails(episodeId) {
 
 export async function loadShowDetails(id) {
   const generation = navigationGeneration;
+  if (typeof activeFavoriteRequestId !== 'undefined') activeFavoriteRequestId++;
   const detailTitle = document.getElementById('detail-title');
   const detailSynopsis = document.getElementById('detail-synopsis');
   const detailPoster = document.getElementById('detail-poster');
@@ -1117,6 +1584,7 @@ export async function loadShowDetails(id) {
   const detailAge = document.getElementById('detail-age');
   const detailStatusBadge = document.getElementById('detail-status-badge');
   const detailCast = document.getElementById('detail-cast');
+  const detailCastToggle = document.getElementById('detail-cast-toggle');
   const detailStudio = document.getElementById('detail-studio');
   const detailDirector = document.getElementById('detail-director');
   const detailWriter = document.getElementById('detail-writer');
@@ -1126,6 +1594,7 @@ export async function loadShowDetails(id) {
   if (detailTitle) detailTitle.textContent = 'Cargando...';
   if (detailSynopsis) detailSynopsis.textContent = '';
   if (detailCast) detailCast.innerHTML = '';
+  if (detailCastToggle) detailCastToggle.hidden = true;
   if (detailStudio) detailStudio.textContent = '--';
   if (detailDirector) detailDirector.textContent = '--';
   if (detailWriter) detailWriter.textContent = '--';
@@ -1141,6 +1610,7 @@ export async function loadShowDetails(id) {
     const show = data.show || data;
     const episodes = Array.isArray(data.episodes) ? data.episodes : (show.episodes || []);
     currentShowEpisodes = episodes;
+    currentShowObj = show;
     // Per-season poster/banner/synopsis (the show's own art is its latest season's).
     const seasonInfoList = Array.isArray(data.season_info) ? data.season_info : (Array.isArray(show.season_info) ? show.season_info : []);
     const seasonInfo = new Map(seasonInfoList.map(info => [String(info.season_number), info]));
@@ -1149,7 +1619,7 @@ export async function loadShowDetails(id) {
     if (detailSynopsis) detailSynopsis.textContent = show.synopsis || 'Sin sinopsis disponible.';
     const detailPosterSrc = catalogueImageUrl(show.poster_path || '') || '/assets/illustrations/poster_placeholder.svg';
     if (detailPoster) {
-      detailPoster.onerror = () => { detailPoster.src = '/assets/illustrations/poster_placeholder.svg'; };
+      detailPoster.dataset.fallbackSrc = '/assets/illustrations/poster_placeholder.svg';
       detailPoster.src = detailPosterSrc;
     }
     const ambientBg = document.querySelector('.detail-ambient-bg');
@@ -1165,7 +1635,18 @@ export async function loadShowDetails(id) {
         ? ambientBg.querySelector('video.ambient-loop-video')
         : (typeof ambientBg.querySelectorAll === 'function' ? (ambientBg.querySelectorAll('video.ambient-loop-video')[0] || null) : null);
 
-      if (loops && loops.length > 0 && loops[0]) {
+      const rawBackdrop = show.backdrop_path || show.poster_path || '';
+      const hasBackdropImg = Boolean(rawBackdrop && String(rawBackdrop).trim());
+      const backdropUrl = hasBackdropImg ? catalogueImageUrl(rawBackdrop) : '';
+      if (hasBackdropImg && backdropUrl) {
+        ambientBg.classList.add('has-backdrop');
+        ambientBg.classList.remove('has-no-backdrop');
+      } else {
+        ambientBg.classList.remove('has-backdrop');
+        ambientBg.classList.add('has-no-backdrop');
+      }
+      // Old PCs (lite mode) skip the looping video; elsewhere the still image stays until the loop really plays.
+      if (loops && loops.length > 0 && loops[0] && !document.documentElement.classList.contains('perf-lite')) {
         const loopSrc = loops[0].startsWith('/') ? loops[0] : `/library/${loops[0]}`;
         if (!ambientVideo) {
           ambientVideo = document.createElement('video');
@@ -1191,19 +1672,24 @@ export async function loadShowDetails(id) {
             ambientBg.appendChild(ambientVideo);
           }
         }
-        ambientVideo.src = loopSrc;
-        ambientVideo.play().catch(() => {});
-        ambientBg.style.backgroundImage = 'none';
+        ambientBg.style.backgroundImage = backdropUrl ? `url("${backdropUrl}")` : 'none';
         // The loop is the show's art: season changes must not paint a banner under it.
         if (ambientBg.dataset) delete ambientBg.dataset.seasonArt;
+        const loopVideo = ambientVideo;
+        loopVideo.onplaying = () => { ambientBg.style.backgroundImage = 'none'; };
+        loopVideo.onerror = () => {
+          loopVideo.remove();
+          ambientBg.style.backgroundImage = backdropUrl ? `url("${backdropUrl}")` : 'none';
+        };
+        loopVideo.src = loopSrc;
+        loopVideo.play().catch(() => {});
       } else {
         if (ambientVideo) {
           ambientVideo.pause();
           ambientVideo.src = '';
           ambientVideo.remove();
         }
-        const backdropUrl = catalogueImageUrl(show.backdrop_path || show.poster_path || '') || '/assets/illustrations/backdrop_placeholder.svg';
-        ambientBg.style.backgroundImage = `url("${backdropUrl}")`;
+        ambientBg.style.backgroundImage = backdropUrl ? `url("${backdropUrl}")` : 'none';
         if (ambientBg.dataset) ambientBg.dataset.seasonArt = '1';
       }
     }
@@ -1226,6 +1712,20 @@ export async function loadShowDetails(id) {
       } else {
         trailerBtn.style.display = 'none';
       }
+    }
+
+    // Watch Party button: preselect first unwatched or first episode
+    const detailPartyBtn = document.getElementById('detail-party-btn');
+    if (detailPartyBtn) {
+      detailPartyBtn.style.display = 'inline-flex';
+      detailPartyBtn.onclick = () => {
+        let targetEpId = null;
+        if (Array.isArray(episodes) && episodes.length > 0) {
+          const unwatched = episodes.find(ep => !currentShowProgressMap[ep.id]?.completed);
+          targetEpId = unwatched ? unwatched.id : episodes[0].id;
+        }
+        openWatchPartyModal('create', { episodeId: targetEpId });
+      };
     }
 
     if (trailerClose && trailerModal && trailerIframe) {
@@ -1264,18 +1764,23 @@ export async function loadShowDetails(id) {
       detailTitle.insertAdjacentElement('afterend', metaBadgesEl);
     }
     if (metaBadgesEl) {
+      // Movies have a runtime instead of an airing status
+      const movieRuntime = show.media_type === 'movie' ? formatRuntime(episodes[0]?.duration) : '';
       const genreTags = String(show.genres || '').split(',').map(g => g.trim()).filter(Boolean)
         .map(g => `<span class="detail-genre-tag">${escapeHtml(genreLabel(g))}</span>`).join('');
       metaBadgesEl.innerHTML = `
         ${show.rating ? `<span class="detail-badge-pill"><i data-lucide="star" class="icon-star-badge"></i> ${Number(show.rating).toFixed(1)}</span>` : ''}
         ${show.year ? `<span class="detail-badge-pill" data-meta="year">${escapeHtml(show.year)}</span>` : ''}
         ${show.age_rating ? `<span class="detail-badge-pill">${escapeHtml(show.age_rating)}</span>` : ''}
-        <span class="badge ${show.status === 'airing' ? 'badge-status-airing' : 'badge-subtle'}" data-meta="status">${statusLabel}</span>
+        ${show.media_type === 'movie'
+          ? `<span class="detail-badge-pill">Película</span>${movieRuntime ? `<span class="detail-badge-pill">${escapeHtml(movieRuntime)}</span>` : ''}`
+          : `<span class="badge ${show.status === 'airing' ? 'badge-status-airing' : 'badge-subtle'}" data-meta="status">${statusLabel}</span>`}
         ${genreTags}
       `;
     }
 
     // Cast members
+    let hasCast = false;
     if (detailCast) {
       let cast = [];
       if (Array.isArray(show.cast_members)) {
@@ -1283,22 +1788,51 @@ export async function loadShowDetails(id) {
       } else if (typeof show.cast_members === 'string') {
         try { cast = JSON.parse(show.cast_members); } catch { cast = []; }
       }
-      if (!Array.isArray(cast) || cast.length === 0) {
-        detailCast.innerHTML = '<p class="text-muted">Sin información de reparto.</p>';
+      hasCast = Array.isArray(cast) && cast.length > 0;
+      if (!hasCast) {
+        detailCast.innerHTML = '';
       } else {
-        detailCast.innerHTML = cast.map(c => `
-          <div class="cast-chip">
+        // TMDB lists the main roles first; the long tail (extras, one-episode parts) stays behind a toggle.
+        const CAST_PREVIEW = 6;
+        detailCast.innerHTML = cast.map((c, i) => `
+          <div class="cast-chip"${i >= CAST_PREVIEW ? ' hidden' : ''}>
             <span class="cast-character">${escapeHtml(c.character || 'Personaje')}</span>
-            <span class="cast-actor">(${escapeHtml(c.name || 'Actor')})</span>
+            <span class="cast-actor">${escapeHtml(c.name || 'Actor')}</span>
           </div>
         `).join('');
+        if (detailCastToggle && cast.length > CAST_PREVIEW) {
+          let expanded = false;
+          const collapsedLabel = `Ver reparto completo (${cast.length})`;
+          detailCastToggle.textContent = collapsedLabel;
+          detailCastToggle.setAttribute('aria-expanded', 'false');
+          detailCastToggle.hidden = false;
+          detailCastToggle.onclick = () => {
+            expanded = !expanded;
+            detailCast.querySelectorAll('.cast-chip').forEach((chip, i) => {
+              chip.hidden = !expanded && i >= CAST_PREVIEW;
+            });
+            detailCastToggle.textContent = expanded ? 'Ver menos' : collapsedLabel;
+            detailCastToggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+          };
+        }
       }
     }
 
     // Production credits (Estudio, Director, Guionista)
-    if (detailStudio) detailStudio.textContent = (show.studio && show.studio.trim()) || '--';
-    if (detailDirector) detailDirector.textContent = (show.director && show.director.trim()) || '--';
-    if (detailWriter) detailWriter.textContent = (show.writer && show.writer.trim()) || '--';
+    const studio = String(show.studio || '').trim();
+    const director = String(show.director || '').trim();
+    const writer = String(show.writer || '').trim();
+    if (detailStudio) detailStudio.textContent = studio || '--';
+    if (detailDirector) detailDirector.textContent = director || '--';
+    if (detailWriter) detailWriter.textContent = writer || '--';
+    // A block of "--" and "Sin información" says nothing: hide what has no data.
+    const hasCredits = Boolean(studio || director || writer);
+    const castSection = detailCast && typeof detailCast.closest === 'function' ? detailCast.closest('.cast-section') : null;
+    const creditsGrid = castSection ? castSection.querySelector('.production-credits-grid') : null;
+    if (creditsGrid) creditsGrid.hidden = !hasCredits;
+    if (castSection) castSection.hidden = !hasCast && !hasCredits;
+    const castHeading = castSection ? castSection.querySelector('.section-title') : null;
+    if (castHeading) castHeading.hidden = !hasCast;
 
     // User session for show interactions
     const userSession = (typeof getUserAndProfile === 'function')
@@ -1339,8 +1873,155 @@ export async function loadShowDetails(id) {
       }
     }
 
-    // Seasons and episodes
-    if (seasonTabs && episodesList) {
+    // Primary Play / Continue Action Button based on user progress
+    const detailPlayBtn = document.getElementById('detail-play-btn');
+    const detailPlayText = document.getElementById('detail-play-text');
+    const detailPlayProgress = document.getElementById('detail-play-progress');
+    const detailPlayProgressFill = document.getElementById('detail-play-progress-fill');
+
+    const updateDetailPlayButton = () => {
+      if (!detailPlayBtn) return;
+      if (!episodes || episodes.length === 0) {
+        detailPlayBtn.style.display = 'none';
+        return;
+      }
+      const ordered = typeof orderEpisodes === 'function' ? orderEpisodes(episodes) : [...episodes];
+      if (ordered.length === 0) {
+        detailPlayBtn.style.display = 'none';
+        return;
+      }
+
+      let targetEp = null;
+      let resumeMins = 0;
+      let resumePercent = 0;
+      let isResume = false;
+
+      // Check last watched episode first if in progress
+      if (lastWatchedEpisodeId) {
+        const lastEp = ordered.find(e => String(e.id) === String(lastWatchedEpisodeId));
+        if (lastEp) {
+          const prog = showProgressMap[lastEp.id];
+          if (prog) {
+            const watchedSec = prog.progress_seconds ?? prog.progress ?? 0;
+            const durSec = prog.duration || lastEp.duration || 0;
+            const pct = durSec > 0 ? (watchedSec / durSec) * 100 : 0;
+            const isCompleted = Boolean(prog.completed) || pct >= 85;
+            if (!isCompleted && watchedSec > 15) {
+              targetEp = lastEp;
+              resumeMins = Math.max(1, Math.round(watchedSec / 60));
+              resumePercent = Math.min(100, Math.max(0, Math.round(pct)));
+              isResume = true;
+            }
+          }
+        }
+      }
+
+      // If no resume from last watched, look for any in-progress episode
+      if (!targetEp) {
+        for (const ep of ordered) {
+          const prog = showProgressMap[ep.id];
+          if (!prog) continue;
+          const watchedSec = prog.progress_seconds ?? prog.progress ?? 0;
+          const durSec = prog.duration || ep.duration || 0;
+          const pct = durSec > 0 ? (watchedSec / durSec) * 100 : 0;
+          const isCompleted = Boolean(prog.completed) || pct >= 85;
+          if (!isCompleted && watchedSec > 15) {
+            targetEp = ep;
+            resumeMins = Math.max(1, Math.round(watchedSec / 60));
+            resumePercent = Math.min(100, Math.max(0, Math.round(pct)));
+            isResume = true;
+            break;
+          }
+        }
+      }
+
+      // If not in progress, find first unwatched episode after the latest completed one
+      if (!targetEp) {
+        let lastCompletedIndex = -1;
+        for (let i = 0; i < ordered.length; i++) {
+          const ep = ordered[i];
+          const prog = showProgressMap[ep.id];
+          if (prog) {
+            const watchedSec = prog.progress_seconds ?? prog.progress ?? 0;
+            const durSec = prog.duration || ep.duration || 0;
+            const pct = durSec > 0 ? (watchedSec / durSec) * 100 : 0;
+            if (Boolean(prog.completed) || pct >= 85) {
+              lastCompletedIndex = i;
+            }
+          }
+        }
+        // Skip files that are not in the library right now: the button must not offer "No disponible".
+        const firstPlayable = from => ordered.slice(from).find(ep => ep.available !== false);
+        if (lastCompletedIndex >= 0 && lastCompletedIndex < ordered.length - 1) {
+          targetEp = firstPlayable(lastCompletedIndex + 1) || null;
+        }
+        if (!targetEp) targetEp = firstPlayable(0) || ordered[0];
+      }
+
+      if (!targetEp) targetEp = ordered[0];
+
+      const sNum = (targetEp.season_number !== undefined && targetEp.season_number !== null) ? targetEp.season_number : 1;
+      const eNum = (targetEp.episode_number !== undefined && targetEp.episode_number !== null) ? targetEp.episode_number : 1;
+      const sCode = sNum === 0 ? 'Esp' : `T${sNum}`;
+      const eCode = `E${eNum}`;
+
+      let labelText = isResume
+        ? `Continuar ${sCode}:${eCode} · ${resumeMins} min`
+        : `Reproducir ${sCode}:${eCode}`;
+      if (show.media_type === 'movie') {
+        // A movie has no season/episode code: say what is left instead.
+        const totalSec = targetEp.duration || 0;
+        const leftMin = totalSec > 0 ? Math.max(1, Math.round((totalSec * (1 - resumePercent / 100)) / 60)) : 0;
+        labelText = isResume && leftMin > 0 ? `Continuar · quedan ${leftMin} min` : 'Reproducir película';
+      }
+
+      if (detailPlayText) detailPlayText.textContent = labelText;
+      if (detailPlayProgress && detailPlayProgressFill) {
+        if (isResume && resumePercent > 0) {
+          detailPlayProgress.hidden = false;
+          detailPlayProgressFill.style.width = `${resumePercent}%`;
+        } else {
+          detailPlayProgress.hidden = true;
+        }
+      }
+
+      detailPlayBtn.style.display = 'inline-flex';
+      detailPlayBtn.setAttribute('aria-label', `${labelText} - ${targetEp.title || targetEp.id}`);
+      detailPlayBtn.onclick = () => {
+        if (targetEp.available === false) {
+          if (typeof showToast === 'function') {
+            showToast('Este episodio no está disponible en la biblioteca ahora mismo', 'error');
+          }
+          return;
+        }
+        window.location.hash = `#/player/${encodeURIComponent(targetEp.id)}`;
+      };
+    };
+
+    window.refreshDetailPlayButton = updateDetailPlayButton;
+    updateDetailPlayButton();
+
+    // Seasons and episodes (a movie has neither: one "Película" row with its runtime and quality)
+    const isMovieShow = show.media_type === 'movie';
+    const episodesHeading = typeof document.querySelector === 'function' ? document.querySelector('.episodes-header .section-title') : null;
+    if (episodesHeading) episodesHeading.textContent = isMovieShow ? 'Película' : 'Capítulos';
+    if (isMovieShow && episodesList) {
+      const seasonStripEl = document.getElementById('season-strip');
+      const seasonSelectWrap = document.getElementById('season-select-wrapper');
+      if (seasonStripEl) {
+        seasonStripEl.hidden = true;
+        seasonStripEl.innerHTML = '';
+      }
+      if (seasonSelectWrap) seasonSelectWrap.hidden = true;
+      if (seasonTabs) {
+        seasonTabs.hidden = true;
+        seasonTabs.innerHTML = '';
+      }
+      currentShowProgressMap = showProgressMap;
+      currentShowSeasons = { 1: episodes };
+      currentSelectedSeason = 1;
+      renderEpisodeList(episodes, episodesList, show.poster_path, showProgressMap, episodeListOptions(show));
+    } else if (seasonTabs && episodesList) {
       const seasons = {};
       episodes.forEach(ep => {
         const sNum = (ep.season_number !== undefined && ep.season_number !== null && ep.season_number !== '') ? ep.season_number : 1;
@@ -1373,8 +2054,18 @@ export async function loadShowDetails(id) {
           detailPoster.src = catalogueImageUrl((info && info.poster_path) || show.poster_path || '') || '/assets/illustrations/poster_placeholder.svg';
         }
         if (ambientBg && ambientBg.dataset && ambientBg.dataset.seasonArt) {
-          const backdropUrl = catalogueImageUrl((info && info.backdrop_path) || show.backdrop_path || show.poster_path || '') || '/assets/illustrations/backdrop_placeholder.svg';
-          ambientBg.style.backgroundImage = `url("${backdropUrl}")`;
+          const rawSeasonBackdrop = (info && info.backdrop_path) || show.backdrop_path || show.poster_path || '';
+          const hasSeasonBackdrop = Boolean(rawSeasonBackdrop && String(rawSeasonBackdrop).trim());
+          const backdropUrl = hasSeasonBackdrop ? catalogueImageUrl(rawSeasonBackdrop) : '';
+          if (hasSeasonBackdrop && backdropUrl) {
+            ambientBg.classList.add('has-backdrop');
+            ambientBg.classList.remove('has-no-backdrop');
+            ambientBg.style.backgroundImage = `url("${backdropUrl}")`;
+          } else {
+            ambientBg.classList.remove('has-backdrop');
+            ambientBg.classList.add('has-no-backdrop');
+            ambientBg.style.backgroundImage = 'none';
+          }
         }
         if (detailSynopsis) detailSynopsis.textContent = (info && info.synopsis) || show.synopsis || 'Sin sinopsis disponible.';
         if (seasonEyebrow) {
@@ -1412,9 +2103,12 @@ export async function loadShowDetails(id) {
         return prog.completed || (dur > 0 && prog.progress_seconds / dur >= 0.85);
       }).length;
 
+      const seasonSelectWrapper = document.getElementById('season-select-wrapper');
+
       if (useStrip) {
         seasonTabs.innerHTML = '';
         seasonTabs.hidden = true;
+        if (seasonSelectWrapper) seasonSelectWrapper.hidden = true;
         seasonStrip.hidden = false;
         let order = 0;
         seasonStrip.innerHTML = `
@@ -1454,13 +2148,48 @@ export async function loadShowDetails(id) {
           seasonStrip.hidden = true;
           seasonStrip.innerHTML = '';
         }
-        seasonTabs.hidden = false;
+        seasonTabs.hidden = true;
         seasonTabs.innerHTML = seasonNums.map(num => {
           const isActive = String(num) === String(defaultSeason);
           return `<button class="season-tab ${isActive ? 'active' : ''}" data-season="${escapeHtmlAttribute(num)}">${escapeHtml(seasonLabel(num))}</button>`;
         }).join('');
+        if (seasonSelectWrapper) {
+          seasonSelectWrapper.hidden = false;
+          if (seasonNums.length > 1) {
+            seasonSelectWrapper.innerHTML = `
+              <select class="season-select" id="season-select" aria-label="Seleccionar temporada">
+                ${seasonNums.map(num => {
+                  const list = seasons[num] || [];
+                  const isActive = String(num) === String(defaultSeason);
+                  const capText = list.length === 1 ? '1 capítulo' : `${list.length} capítulos`;
+                  return `<option value="${escapeHtmlAttribute(num)}"${isActive ? ' selected' : ''}>${escapeHtml(seasonLabel(num))} (${capText})</option>`;
+                }).join('')}
+              </select>
+              <i data-lucide="chevron-down" class="season-select-icon"></i>
+            `;
+            const seasonSelectEl = seasonSelectWrapper.querySelector('.season-select');
+            if (seasonSelectEl) {
+              seasonSelectEl.onchange = () => {
+                const sNum = seasonSelectEl.value;
+                currentSelectedSeason = sNum;
+                applySeason(sNum);
+                renderEpisodeList(seasons[sNum] || [], episodesList, show.poster_path, showProgressMap);
+              };
+            }
+          } else if (seasonNums.length === 1) {
+            const singleNum = seasonNums[0];
+            const singleList = seasons[singleNum] || [];
+            const capText = singleList.length === 1 ? '1 capítulo' : `${singleList.length} capítulos`;
+            seasonSelectWrapper.innerHTML = `
+              <span class="season-single-label">${escapeHtml(seasonLabel(singleNum))} (${capText})</span>
+            `;
+          }
+        }
       }
 
+      currentShowProgressMap = showProgressMap;
+      currentShowSeasons = seasons;
+      currentSelectedSeason = defaultSeason;
       applySeason(defaultSeason);
       renderEpisodeList(seasons[defaultSeason] || episodes, episodesList, show.poster_path, showProgressMap);
 
@@ -1474,6 +2203,7 @@ export async function loadShowDetails(id) {
           tab.classList.add('active');
           if (tab.setAttribute) tab.setAttribute('aria-selected', 'true');
           const sNum = tab.getAttribute('data-season');
+          currentSelectedSeason = sNum;
           applySeason(sNum);
           renderEpisodeList(seasons[sNum] || [], episodesList, show.poster_path, showProgressMap);
         };
@@ -1602,7 +2332,7 @@ export async function loadShowDetails(id) {
       if (hasAudioChoice || hasSubChoice) {
         trackPrefContainer.style.display = 'flex';
 
-        const languagePrefs = readLanguagePrefs(localStorage, window.userPreferences);
+        const languagePrefs = readLanguagePrefs(localStorage, window.userPreferences, { audio: AuthManager.langPrefKey('audio'), sub: AuthManager.langPrefKey('sub') });
         let currentAudioPref = languagePrefs.audio;
         let currentSubPref = languagePrefs.subtitle;
 
@@ -1623,8 +2353,7 @@ export async function loadShowDetails(id) {
               audioPillsContainer.querySelectorAll('.detail-pref-pill').forEach(p => p.classList.remove('active'));
               pill.classList.add('active');
               const lang = pill.getAttribute('data-lang');
-              localStorage.setItem('kura_pref_audio_lang', lang);
-              localStorage.setItem('kurastream_preferred_audio_language', lang);
+              localStorage.setItem(AuthManager.langPrefKey('audio'), lang);
               if (window.userPreferences) {
                 window.userPreferences.preferred_audio_language = lang;
               }
@@ -1657,8 +2386,7 @@ export async function loadShowDetails(id) {
               subPillsContainer.querySelectorAll('.detail-pref-pill').forEach(p => p.classList.remove('active'));
               pill.classList.add('active');
               const lang = pill.getAttribute('data-lang');
-              localStorage.setItem('kura_pref_sub_lang', lang);
-              localStorage.setItem('kurastream_preferred_subtitle_language', lang);
+              localStorage.setItem(AuthManager.langPrefKey('sub'), lang);
               if (window.userPreferences) {
                 window.userPreferences.preferred_subtitle_language = lang;
               }
@@ -1671,19 +2399,40 @@ export async function loadShowDetails(id) {
       }
     }
 
+    const hasAuth = typeof AuthManager !== 'undefined';
+    const isUserAuth = hasAuth && typeof AuthManager.isAuthenticated === 'function' ? AuthManager.isAuthenticated() : Boolean(token);
+    const getAuthUser = () => (hasAuth && typeof AuthManager.getUser === 'function' ? AuthManager.getUser() : null);
+    const getAuthProfile = () => (hasAuth && typeof AuthManager.getActiveProfile === 'function' ? AuthManager.getActiveProfile() : null);
+    const getAuthToken = () => (hasAuth && typeof AuthManager.getToken === 'function' ? AuthManager.getToken() : (token || ''));
+    const safeToast = (msg, type, dur) => { if (typeof showToast === 'function') showToast(msg, type, dur); };
+    const safeOpenLogin = () => { if (typeof openAuthModal === 'function') openAuthModal('login'); };
+
+    const initialProfile = getAuthProfile();
+    const initialProfileId = initialProfile ? initialProfile.id : null;
+
     // Watch-list status (viewing / planned / completed / dropped) for the active profile
     const statusSelect = document.getElementById('detail-list-status');
     if (statusSelect) {
       statusSelect.hidden = !userSession.hasProfile;
       statusSelect.value = '';
       statusSelect.onchange = null;
+      statusSelect.oninput = null;
       if (userSession.hasProfile) {
-        const statusHeaders = { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Authorization': `Bearer ${token}` };
-        try {
-          const res = await fetch('/api/list-status', { headers: statusHeaders });
-          if (res.ok) statusSelect.value = ((await res.json()).statuses || {})[id] || '';
-        } catch {}
+        let statusUserEdited = false;
+        statusSelect.oninput = () => { statusUserEdited = true; };
+
+        const statusHeaders = { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Authorization': `Bearer ${getAuthToken() || token}` };
+        fetch('/api/list-status', { headers: statusHeaders }).then(async (res) => {
+          if (!res.ok || navigationGeneration !== generation) return;
+          const data = await res.json().catch(() => null);
+          if (navigationGeneration !== generation) return;
+          const currentProfile = getAuthProfile();
+          if (!currentProfile || currentProfile.id !== initialProfileId) return;
+          if (statusUserEdited) return;
+          if (data && data.statuses) statusSelect.value = data.statuses[id] || '';
+        }).catch(() => {});
         statusSelect.onchange = async () => {
+          statusUserEdited = true;
           try {
             const res = await fetch('/api/list-status', { method: 'POST', headers: statusHeaders, body: JSON.stringify({ show_id: id, status: statusSelect.value }) });
             if (!res.ok) throw new Error();
@@ -1696,18 +2445,28 @@ export async function loadShowDetails(id) {
     }
 
     // Personal 1-5 rating (feeds "Porque viste ...")
-    const ratingSelect = document.getElementById('detail-rating');
+    const ratingSelect = document.querySelector('select#detail-rating') || document.getElementById('detail-rating');
     if (ratingSelect) {
       ratingSelect.hidden = !userSession.hasProfile;
       ratingSelect.value = '';
       ratingSelect.onchange = null;
+      ratingSelect.oninput = null;
       if (userSession.hasProfile) {
-        const ratingHeaders = { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Authorization': `Bearer ${token}` };
-        try {
-          const res = await fetch('/api/ratings', { headers: ratingHeaders });
-          if (res.ok) ratingSelect.value = String(((await res.json()).ratings || {})[id] || '');
-        } catch {}
+        let ratingUserEdited = false;
+        ratingSelect.oninput = () => { ratingUserEdited = true; };
+
+        const ratingHeaders = { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'Authorization': `Bearer ${getAuthToken() || token}` };
+        fetch('/api/ratings', { headers: ratingHeaders }).then(async (res) => {
+          if (!res.ok || navigationGeneration !== generation) return;
+          const data = await res.json().catch(() => null);
+          if (navigationGeneration !== generation) return;
+          const currentProfile = getAuthProfile();
+          if (!currentProfile || currentProfile.id !== initialProfileId) return;
+          if (ratingUserEdited) return;
+          if (data && data.ratings) ratingSelect.value = String(data.ratings[id] || '');
+        }).catch(() => {});
         ratingSelect.onchange = async () => {
+          ratingUserEdited = true;
           try {
             const res = await fetch('/api/ratings', { method: 'POST', headers: ratingHeaders, body: JSON.stringify({ show_id: id, rating: ratingSelect.value ? Number(ratingSelect.value) : null }) });
             if (!res.ok) throw new Error();
@@ -1742,59 +2501,93 @@ export async function loadShowDetails(id) {
       }
     };
 
-    if (userSession.hasProfile) {
-      try {
-        const favCheckRes = await fetch(`/api/favorites/check?show_id=${encodeURIComponent(id)}`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        if (favCheckRes.ok) {
-          const favData = await favCheckRes.json();
-          updateFavoriteUI(Boolean(favData && favData.favorited));
-        }
-      } catch {}
-    } else {
-      updateFavoriteUI(false);
-    }
-
-    const hasAuth = typeof AuthManager !== 'undefined';
-    const isUserAuth = hasAuth && typeof AuthManager.isAuthenticated === 'function' ? AuthManager.isAuthenticated() : Boolean(token);
-    const getAuthUser = () => (hasAuth && typeof AuthManager.getUser === 'function' ? AuthManager.getUser() : null);
-    const getAuthProfile = () => (hasAuth && typeof AuthManager.getActiveProfile === 'function' ? AuthManager.getActiveProfile() : null);
-    const getAuthToken = () => (hasAuth && typeof AuthManager.getToken === 'function' ? AuthManager.getToken() : (token || ''));
-    const safeToast = (msg, type, dur) => { if (typeof showToast === 'function') showToast(msg, type, dur); };
-    const safeOpenLogin = () => { if (typeof openAuthModal === 'function') openAuthModal('login'); };
+    let isCurrentFav = false;
+    let userToggled = false;
 
     if (favBtn) {
+      updateFavoriteUI(false);
+      favBtn.disabled = false;
       favBtn.onclick = async () => {
-        if (!isUserAuth) {
+        const currentAuth = (hasAuth && typeof AuthManager.isAuthenticated === 'function') ? AuthManager.isAuthenticated() : Boolean(token);
+        if (!currentAuth) {
           safeToast('Inicia sesión para agregar a tu lista', 'warning');
           safeOpenLogin();
           return;
         }
+        const currentProfile = getAuthProfile();
+        if (!currentProfile) {
+          safeToast('Elige un perfil para usar Mi Lista', 'warning');
+          return;
+        }
+        if (favBtn.disabled) return;
         favBtn.disabled = true;
+        userToggled = true;
+
+        const thisRequestId = (typeof activeFavoriteRequestId !== 'undefined') ? ++activeFavoriteRequestId : 1;
+        const previousFav = isCurrentFav;
+        const targetFav = !previousFav;
+        updateFavoriteUI(targetFav);
+        isCurrentFav = targetFav;
+
+        const isCurrentOwner = () => {
+          const reqMatch = (typeof activeFavoriteRequestId === 'undefined') || (activeFavoriteRequestId === thisRequestId);
+          return navigationGeneration === generation &&
+                 reqMatch &&
+                 getAuthProfile()?.id === currentProfile.id;
+        };
+
         try {
           const res = await fetch('/api/favorites', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': `Bearer ${getAuthToken()}`
+              'Authorization': `Bearer ${getAuthToken() || token}`
             },
             body: JSON.stringify({ show_id: id })
           });
           if (res.ok) {
-            const data = await res.json();
-            const nowFav = Boolean(data && data.favorited);
-            updateFavoriteUI(nowFav);
-            safeToast(nowFav ? 'Agregado a tu lista' : 'Eliminado de tu lista', 'info');
+            const data = await res.json().catch(() => null);
+            const nowFav = data && typeof data.favorited === 'boolean' ? data.favorited : targetFav;
+            if (isCurrentOwner()) {
+              isCurrentFav = nowFav;
+              updateFavoriteUI(nowFav);
+              safeToast(nowFav ? 'Agregado a tu lista' : 'Eliminado de tu lista', 'info');
+            }
           } else {
-            safeToast('No se pudo actualizar tu lista', 'error');
+            if (isCurrentOwner()) {
+              isCurrentFav = previousFav;
+              updateFavoriteUI(previousFav);
+              safeToast('No se pudo actualizar tu lista', 'error');
+            }
           }
         } catch {
-          safeToast('Error de red al actualizar tu lista', 'error');
+          if (isCurrentOwner()) {
+            isCurrentFav = previousFav;
+            updateFavoriteUI(previousFav);
+            safeToast('Error de red al actualizar tu lista', 'error');
+          }
         } finally {
-          favBtn.disabled = false;
+          if (isCurrentOwner()) {
+            favBtn.disabled = false;
+          }
         }
       };
+    }
+
+    if (userSession.hasProfile) {
+      fetch(`/api/favorites/check?show_id=${encodeURIComponent(id)}`, {
+        headers: { 'Authorization': `Bearer ${getAuthToken() || token}` }
+      }).then(async (favCheckRes) => {
+        if (!favCheckRes.ok || navigationGeneration !== generation) return;
+        const favData = await favCheckRes.json().catch(() => null);
+        if (userToggled || navigationGeneration !== generation || getAuthProfile()?.id !== initialProfileId) {
+          return;
+        }
+        isCurrentFav = Boolean(favData && favData.favorited);
+        updateFavoriteUI(isCurrentFav);
+      }).catch(() => {});
+    } else {
+      updateFavoriteUI(false);
     }
 
     // Comments Section Wiring
@@ -1994,12 +2787,24 @@ function renderLoginRequiredState(container, title, message, illustration) {
   if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
+export function renderCardSkeletonGrid(count = 10) {
+  return Array.from({ length: count }, () => `
+    <div class="show-card show-card-skeleton" aria-hidden="true">
+      <div class="card-img-wrapper skeleton-box"></div>
+      <div class="card-info">
+        <div class="skeleton-line skeleton-title"></div>
+        <div class="skeleton-line skeleton-meta"></div>
+      </div>
+    </div>
+  `).join('');
+}
+
 export async function renderMyListView() {
   const container = document.getElementById('mylist-grid');
   if (!container) return;
   const generation = navigationGeneration;
 
-  container.innerHTML = `<div class="shows-grid"><div class="show-card skeleton" style="height:250px;"></div><div class="show-card skeleton" style="height:250px;"></div><div class="show-card skeleton" style="height:250px;"></div><div class="show-card skeleton" style="height:250px;"></div></div>`;
+  container.innerHTML = `<div class="shows-grid">${renderCardSkeletonGrid(6)}</div>`;
   const { activeUser, profileName, token, hasProfile } = getUserAndProfile();
   let favorites = [];
 
@@ -2079,7 +2884,7 @@ export async function renderHistoryView() {
 
   if (!Array.isArray(historyItems) || historyItems.length === 0) {
     container.innerHTML = `
-      <div class="empty-state-card">
+      <div class="empty-state-card col-span-all">
         <img src="/assets/illustrations/empty_history.svg" alt="" class="empty-state-img">
         <h3>Tu historial está despejado</h3>
         <p>Los episodios y películas que reproduzcas aparecerán aquí para que continúes donde los dejaste.</p>
@@ -2100,7 +2905,7 @@ export async function renderHistoryView() {
 
     return `
       <div class="history-item">
-        <img src="${escapeHtmlAttribute(catalogueImageUrl(poster) || '/assets/illustrations/backdrop_placeholder.svg')}" alt="${escapeHtmlAttribute(showTitle)}">
+        <img src="${escapeHtmlAttribute(catalogueImageUrl(poster) || '/assets/illustrations/backdrop_placeholder.svg')}" alt="${escapeHtmlAttribute(showTitle)}" data-fallback-src="/assets/illustrations/backdrop_placeholder.svg">
         <div class="history-item-info">
           <h4>${escapeHtml(showTitle)}</h4>
           <span>${escapeHtml(seasonEpStr ? seasonEpStr + ' - ' : '')}${escapeHtml(epTitle)} • ${progressPercent}% visto</span>
@@ -2123,6 +2928,8 @@ export async function renderHistoryView() {
       btn.disabled = true;
       try {
         await deleteHistory(`episode_id=${encodeURIComponent(btn.dataset.removeEpisode)}`);
+        profileHistoryShowIds = null;
+        profileHistoryLoadedKey = null;
         renderHistoryView();
       } catch {
         btn.disabled = false;
@@ -2136,6 +2943,8 @@ export async function renderHistoryView() {
       clearBtn.disabled = true;
       try {
         await deleteHistory('clear=all');
+        profileHistoryShowIds = null;
+        profileHistoryLoadedKey = null;
         showToast('Historial borrado', 'success');
         renderHistoryView();
       } catch {
@@ -2181,16 +2990,19 @@ export async function loadPopularSidebar(currentShowId) {
     popularSidebar.style.display = '';
     popularSidebar.innerHTML = `
       <h3 class="section-title section-title-compact">Populares</h3>
-      ${popularShows.map(s => `
-        <a class="popular-item" href="${escapeHtmlAttribute('#/show/' + encodeURIComponent(s.id))}" data-catalogue-route="${escapeHtmlAttribute('#/show/' + encodeURIComponent(s.id))}">
-          <img class="popular-item-img" src="${escapeHtmlAttribute(catalogueImageUrl(s.poster_path || ''))}" alt="${escapeHtmlAttribute(s.title)}">
-          <div class="popular-item-info">
-            <h4 class="popular-item-title">${escapeHtml(s.title)}</h4>
-            <span class="popular-item-rating">${(s.rating && Number(s.rating) > 0) ? `<i data-lucide="star"></i> ${Number(s.rating).toFixed(1)}` : '<span>N/A</span>'}</span>
-          </div>
-        </a>
-      `).join('')}
+      <div class="popular-items-rail">
+        ${popularShows.map(s => `
+          <a class="popular-item" href="${escapeHtmlAttribute('#/show/' + encodeURIComponent(s.id))}" data-catalogue-route="${escapeHtmlAttribute('#/show/' + encodeURIComponent(s.id))}">
+            <img class="popular-item-img" src="${escapeHtmlAttribute(catalogueImageUrl(s.poster_path || '') || '/assets/illustrations/poster_placeholder.svg')}" alt="${escapeHtmlAttribute(s.title)}" data-fallback-src="/assets/illustrations/poster_placeholder.svg">
+            <div class="popular-item-info">
+              <h4 class="popular-item-title">${escapeHtml(s.title)}</h4>
+              <span class="popular-item-rating">${(s.rating && Number(s.rating) > 0) ? `<i data-lucide="star"></i> ${Number(s.rating).toFixed(1)}` : '<span>N/A</span>'}</span>
+            </div>
+          </a>
+        `).join('')}
+      </div>
     `;
+    if (typeof lucide !== 'undefined') lucide.createIcons();
   } catch {
     popularSidebar.style.display = 'none';
   }
@@ -2227,44 +3039,85 @@ function calendarTime(item) {
 function renderCalendarTabCounts() {
   const tabs = document.getElementById('day-picker-tabs');
   if (!tabs) return;
+  const daysList = (typeof CALENDAR_DAYS !== 'undefined') ? CALENDAR_DAYS : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const unscheduledKey = (typeof CALENDAR_UNSCHEDULED !== 'undefined') ? CALENDAR_UNSCHEDULED : 'TBA';
+  const todayDay = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+  const todayIndex = daysList.indexOf(todayDay);
+
   tabs.querySelectorAll('.day-tab').forEach(tab => {
     const day = tab.getAttribute('data-day');
+    const dayIndex = daysList.indexOf(day);
     const count = calendarItems(day).length;
-    if (day === CALENDAR_UNSCHEDULED) tab.hidden = count === 0;
+    const isPastDay = dayIndex !== -1 && todayIndex !== -1 && dayIndex < todayIndex;
+
+    if (day === unscheduledKey) tab.hidden = count === 0;
+    if (day === todayDay) {
+      tab.classList.add('is-today');
+    } else {
+      tab.classList.remove('is-today');
+    }
+
     let badge = tab.querySelector('.day-tab-count');
     if (!badge) {
       badge = document.createElement('span');
       badge.className = 'day-tab-count';
       tab.appendChild(badge);
     }
-    badge.textContent = String(count);
+    if (count === 0 && isPastDay && !calendarOnlyLibrary) {
+      badge.textContent = 'Emitido';
+      badge.classList.add('is-past');
+    } else {
+      badge.textContent = String(count);
+      badge.classList.remove('is-past');
+    }
   });
 }
 
-/** One table per day: hour, title, episode, studio and whether it is already in the library. */
+/** One table per day on desktop and cards on mobile: hour, title, episode, studio and status. */
 export function renderCalendarDay(dayName) {
   const gridContainer = document.getElementById('calendar-grid-content');
   if (!gridContainer || !calendarDataCache) return;
 
+  const daysList = (typeof CALENDAR_DAYS !== 'undefined') ? CALENDAR_DAYS : ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const unscheduledKey = (typeof CALENDAR_UNSCHEDULED !== 'undefined') ? CALENDAR_UNSCHEDULED : 'TBA';
   const showsList = calendarItems(dayName);
+  const todayDay = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+  const todayIndex = daysList.indexOf(todayDay);
+  const dayIndex = daysList.indexOf(dayName);
+  const isPastDay = dayIndex !== -1 && todayIndex !== -1 && dayIndex < todayIndex;
 
   if (showsList.length === 0) {
-    const title = calendarOnlyLibrary ? 'Ningún anime de tu biblioteca se emite este día' : 'No hay estrenos programados para este día';
+    let title = 'No hay estrenos programados para este día';
+    let subtitle = '';
+    let iconName = 'calendar-off';
+
+    if (calendarOnlyLibrary) {
+      title = 'Ningún anime de tu biblioteca se emite este día';
+    } else if (isPastDay) {
+      title = 'Los episodios de este día ya fueron emitidos esta semana';
+      subtitle = '<p class="calendar-empty-hint">Revisa los días posteriores de la semana o busca el anime en tu catálogo.</p>';
+      iconName = 'check-circle';
+    }
+
     gridContainer.innerHTML = `
       <div class="empty-state">
-        <i data-lucide="calendar-off"></i>
+        <i data-lucide="${iconName}"></i>
         <h2>${escapeHtml(title)}</h2>
+        ${subtitle}
       </div>`;
     if (typeof lucide !== 'undefined') lucide.createIcons();
     return;
   }
 
   const nowSec = Date.now() / 1000;
-  const rows = showsList.map(item => {
+  let rowsHtml = '';
+  let cardsHtml = '';
+
+  showsList.forEach(item => {
     const localId = item.local_show_id || item.library_show_id;
     const hasLocal = Boolean(item.in_library && localId);
     const route = hasLocal ? '#/show/' + encodeURIComponent(localId) : '';
-    const aired = item.airing_at && Number(item.airing_at) < nowSec;
+    const aired = Boolean(item.airing_at && Number(item.airing_at) < nowSec);
     const cover = catalogueImageUrl(item.cover_image || '') || '/assets/illustrations/poster_placeholder.svg';
     const subtitle = item.romaji_title && item.romaji_title !== item.title ? item.romaji_title : (item.genres || '');
     const titleHtml = hasLocal
@@ -2273,12 +3126,16 @@ export function renderCalendarDay(dayName) {
     const status = hasLocal
       ? '<span class="calendar-status is-library"><i data-lucide="check"></i> En tu biblioteca</span>'
       : '<span class="calendar-status is-external">No disponible</span>';
-    return `
-      <tr class="${hasLocal ? 'is-linked' : ''}${aired ? ' is-aired' : ''}" title="${escapeHtmlAttribute(calendarCardMeta(item))}"${hasLocal ? ` data-catalogue-route="${escapeHtmlAttribute(route)}"` : ''}>
-        <td class="calendar-cell-time"><span class="calendar-time">${escapeHtml(calendarTime(item))}</span></td>
+    const itemMeta = calendarCardMeta(item);
+    const timeFormatted = calendarTime(item);
+
+    // Desktop table row
+    rowsHtml += `
+      <tr class="${hasLocal ? 'is-linked' : ''}${aired ? ' is-aired' : ''}" title="${escapeHtmlAttribute(itemMeta)}"${hasLocal ? ` data-catalogue-route="${escapeHtmlAttribute(route)}"` : ''}>
+        <td class="calendar-cell-time"><span class="calendar-time">${escapeHtml(timeFormatted)}</span></td>
         <td class="calendar-cell-title">
           <div class="calendar-title-cell">
-            <img src="${escapeHtmlAttribute(cover)}" alt="" loading="lazy" data-fallback-src="/assets/illustrations/poster_placeholder.svg">
+            <img src="${escapeHtmlAttribute(cover)}" alt="" width="44" height="64" decoding="async" data-fallback-src="/assets/illustrations/poster_placeholder.svg">
             <div class="calendar-title-text">${titleHtml}${subtitle ? `<small>${escapeHtml(subtitle)}</small>` : ''}</div>
           </div>
         </td>
@@ -2286,13 +3143,39 @@ export function renderCalendarDay(dayName) {
         <td class="calendar-cell-studio">${escapeHtml(item.studio || '—')}</td>
         <td class="calendar-cell-status">${status}</td>
       </tr>`;
-  }).join('');
 
-  const note = dayName === CALENDAR_UNSCHEDULED
+    // Mobile card
+    cardsHtml += `
+      <div class="calendar-card${hasLocal ? ' is-linked' : ''}${aired ? ' is-aired' : ''}" title="${escapeHtmlAttribute(itemMeta)}"${hasLocal ? ` data-catalogue-route="${escapeHtmlAttribute(route)}"` : ''}>
+        <div class="calendar-card-poster">
+          <img src="${escapeHtmlAttribute(cover)}" alt="" width="68" height="96" decoding="async" data-fallback-src="/assets/illustrations/poster_placeholder.svg">
+        </div>
+        <div class="calendar-card-body">
+          <div class="calendar-card-top">
+            <span class="calendar-time-badge"><i data-lucide="clock"></i> ${escapeHtml(timeFormatted)}</span>
+            ${item.episode ? `<span class="calendar-episode-badge">Episodio ${escapeHtml(String(item.episode))}</span>` : ''}
+            ${aired ? '<span class="calendar-aired-tag">Ya emitido</span>' : ''}
+          </div>
+          <div class="calendar-card-title">
+            ${titleHtml}
+            ${subtitle ? `<span class="calendar-card-subtitle">${escapeHtml(subtitle)}</span>` : ''}
+          </div>
+          <div class="calendar-card-bottom">
+            <span class="calendar-card-studio">${escapeHtml(item.studio || '—')}</span>
+            <div class="calendar-card-status">${status}</div>
+          </div>
+        </div>
+      </div>`;
+  });
+
+  const note = dayName === unscheduledKey
     ? '<p class="calendar-note">Animes de tu biblioteca marcados como "en emisión" cuyo día aún no se conoce (el servidor no tiene conexión con AniList).</p>'
     : '';
 
   gridContainer.innerHTML = `
+    <div class="calendar-cards-list">
+      ${cardsHtml}
+    </div>
     <div class="calendar-table-wrap">
       <table class="calendar-table">
         <thead>
@@ -2304,13 +3187,12 @@ export function renderCalendarDay(dayName) {
             <th class="calendar-col-status">Estado</th>
           </tr>
         </thead>
-        <tbody>${rows}</tbody>
+        <tbody>${rowsHtml}</tbody>
       </table>
     </div>
     ${note}
   `;
 
-  // Linked rows navigate through the shared [data-catalogue-route] click handler.
   if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
@@ -2353,7 +3235,7 @@ export async function openRandomAnimeModal() {
 
     cardBody.innerHTML = `
       <div class="random-hero">
-        ${backdrop ? `<img class="random-hero-backdrop" src="${escapeHtmlAttribute(backdrop)}" alt="">` : ''}
+        ${backdrop ? `<img class="random-hero-backdrop" src="${escapeHtmlAttribute(backdrop)}" alt="" data-fallback-src="/assets/illustrations/backdrop_placeholder.svg">` : ''}
         <img src="${escapeHtmlAttribute(poster)}" alt="${escapeHtmlAttribute(show.title || '')}" class="random-poster-img" data-fallback-src="/assets/illustrations/poster_placeholder.svg">
         <div class="random-info">
           <p class="random-kicker">Descubrimiento aleatorio</p>
@@ -2434,6 +3316,21 @@ export async function renderStatsView() {
     return;
   }
 
+  if (!stats.watched_episodes && !stats.total_time_seconds && !stats.completed_shows) {
+    cardsGrid.innerHTML = `
+      <div class="empty-state-card col-span-all">
+        <img src="/assets/illustrations/empty_history.svg" alt="" class="empty-state-img">
+        <h3>Aún no tienes estadísticas</h3>
+        <p>Empieza a ver tus animes favoritos para registrar tu tiempo de reproducción, episodios completados y géneros favoritos.</p>
+        <a href="#/" class="btn btn-primary"><i data-lucide="compass"></i> Explorar Catálogo</a>
+      </div>
+    `;
+    chartContainer.innerHTML = '';
+    if (chartCard) chartCard.style.display = 'none';
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+    return;
+  }
+
   const formattedTime = formatWatchTime(stats.total_time_seconds || 0);
   cardsGrid.innerHTML = `
     <div class="stat-card">
@@ -2493,6 +3390,32 @@ export async function renderStatsView() {
   if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
+function formatRelativeNotificationTime(dateInput) {
+  if (!dateInput) return 'Nuevo episodio disponible';
+  const cleanStr = (typeof dateInput === 'string' && !dateInput.includes('Z') && !dateInput.includes('+'))
+    ? dateInput.replace(' ', 'T') + 'Z'
+    : dateInput;
+  const date = new Date(cleanStr);
+  if (isNaN(date.getTime())) return 'Nuevo episodio disponible';
+
+  const diffMs = Date.now() - date.getTime();
+  const diffSec = Math.max(0, Math.floor(diffMs / 1000));
+  const diffMin = Math.floor(diffSec / 60);
+  const diffHours = Math.floor(diffMin / 60);
+  const diffDays = Math.floor(diffHours / 24);
+
+  if (diffSec < 60) return 'Hace un momento';
+  if (diffMin < 60) return diffMin === 1 ? 'Hace 1 minuto' : `Hace ${diffMin} minutos`;
+  if (diffHours < 24) return diffHours === 1 ? 'Hace 1 hora' : `Hace ${diffHours} horas`;
+  if (diffDays === 1) return 'Ayer';
+  if (diffDays < 7) return `Hace ${diffDays} días`;
+  if (diffDays < 30) {
+    const weeks = Math.floor(diffDays / 7);
+    return weeks === 1 ? 'Hace 1 semana' : `Hace ${weeks} semanas`;
+  }
+  return date.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
+}
+
 export async function loadNotifications() {
   const badge = document.getElementById('notification-badge');
   const list = document.getElementById('notifications-list');
@@ -2532,28 +3455,63 @@ export async function loadNotifications() {
     }
   }
 
+  const btnMark = document.getElementById('btn-mark-notifications-read');
+  if (btnMark) {
+    if (unreadCount > 0) {
+      btnMark.textContent = 'Marcar leídas';
+      btnMark.disabled = false;
+      btnMark.style.opacity = '1';
+      btnMark.style.cursor = 'pointer';
+    } else {
+      btnMark.textContent = 'Leídas';
+      btnMark.disabled = true;
+      btnMark.style.opacity = '0.5';
+      btnMark.style.cursor = 'default';
+    }
+  }
+
   if (list) {
     if (notifications.length === 0) {
-      list.innerHTML = `<div class="notification-empty">No hay notificaciones sin leer</div>`;
+      list.innerHTML = `
+        <div class="notification-empty">
+          <i data-lucide="bell-off"></i>
+          <span class="notification-empty-title">Sin notificaciones</span>
+          <span class="notification-empty-desc">Te avisaremos cuando haya nuevos episodios de tus series en Mi Lista.</span>
+        </div>
+      `;
+      if (typeof lucide !== 'undefined') lucide.createIcons();
     } else {
       list.innerHTML = notifications.map(item => {
         const epNum = item.episode_number || item.episode || 1;
         const seasonNum = item.season_number || item.season || '';
         const title = item.show_title || item.title || 'Nuevo episodio';
+        const epTitle = (item.title && item.title !== title) ? item.title : '';
         const poster = item.poster_path || `/api/placeholder-poster?title=${encodeURIComponent(title)}`;
         const targetHash = item.episode_id ? `#/player/${encodeURIComponent(item.episode_id)}` : `#/show/${encodeURIComponent(item.show_id)}`;
 
-        const isUnread = !!item.is_unread;
-        const readClass = isUnread ? '' : ' notification-item-read';
+        const isUnread = Boolean(item.is_unread);
+        const statusClass = isUnread ? ' notification-item-unread' : ' notification-item-read';
+
+        let epInfoText = `Episodio ${escapeHtml(epNum)}`;
+        if (seasonNum) {
+          epInfoText = epTitle
+            ? `T${escapeHtml(seasonNum)}:E${escapeHtml(epNum)} · ${escapeHtml(epTitle)}`
+            : `Temporada ${escapeHtml(seasonNum)} · Episodio ${escapeHtml(epNum)}`;
+        } else if (epTitle) {
+          epInfoText = `Episodio ${escapeHtml(epNum)} · ${escapeHtml(epTitle)}`;
+        }
+
+        const relativeTime = formatRelativeNotificationTime(item.created_at);
 
         return `
-          <a href="${escapeHtmlAttribute(targetHash)}" class="notification-item${readClass}" data-show-id="${escapeHtmlAttribute(item.show_id || '')}" data-episode-id="${escapeHtmlAttribute(item.episode_id || '')}">
+          <a href="${escapeHtmlAttribute(targetHash)}" class="notification-item${statusClass}" data-show-id="${escapeHtmlAttribute(item.show_id || '')}" data-episode-id="${escapeHtmlAttribute(item.episode_id || '')}">
             <img src="${escapeHtmlAttribute(catalogueImageUrl(poster))}" alt="${escapeHtmlAttribute(title)}" class="notification-poster" data-fallback-src="/api/placeholder-poster?title=Show">
             <div class="notification-info">
               <span class="notification-title">${escapeHtml(title)}</span>
-              <span class="notification-ep">Episodio ${escapeHtml(epNum)} ${escapeHtml(seasonNum ? `(Temporada ${seasonNum})` : '')}</span>
-              <span class="notification-time">${escapeHtml(item.message || 'Nuevo lanzamiento disponible')}</span>
+              <span class="notification-ep">${epInfoText}</span>
+              <span class="notification-time">${escapeHtml(relativeTime)}</span>
             </div>
+            ${isUnread ? '<span class="notification-unread-dot" title="No leída" aria-label="No leída"></span>' : ''}
           </a>
         `;
       }).join('');
@@ -2587,9 +3545,31 @@ export async function joinWatchPartyByCode(roomId, nickname = '') {
   }
 }
 
-export function openWatchPartyModal(tab = 'join') {
+let pendingPartyPreselectEpId = null;
+
+export function extractWatchPartyCode(raw) {
+  if (!raw) return '';
+  const text = String(raw).trim();
+  // Extract KURA-... code if present anywhere in the string (full URL, hash, or text)
+  const kuraMatch = text.match(/KURA-[A-Za-z0-9_-]+/i);
+  if (kuraMatch) {
+    return kuraMatch[0].toUpperCase();
+  }
+  // If the user pasted a raw 24-character hex string without KURA- prefix
+  if (/^[A-Fa-f0-9]{24}$/.test(text)) {
+    return ('KURA-' + text).toUpperCase();
+  }
+  // Fallback: extract last URL segment
+  const lastSegment = text.split(/[/\\?#]/).filter(Boolean).pop() || text;
+  return lastSegment.trim().toUpperCase();
+}
+
+export function openWatchPartyModal(tab = 'join', { episodeId = null } = {}) {
   const modal = document.getElementById('modal-watch-party');
   if (!modal) return;
+  if (episodeId) {
+    pendingPartyPreselectEpId = episodeId;
+  }
   modal.style.display = 'flex';
   const tabBtn = document.getElementById(`party-tab-${tab}`);
   if (tabBtn) {
@@ -2600,6 +3580,7 @@ export function openWatchPartyModal(tab = 'join') {
 export function closeWatchPartyModal() {
   const modal = document.getElementById('modal-watch-party');
   if (modal) modal.style.display = 'none';
+  pendingPartyPreselectEpId = null;
 }
 
 export function setupWatchPartyModal() {
@@ -2609,6 +3590,22 @@ export function setupWatchPartyModal() {
 
   const closeModal = () => {
     modal.style.display = 'none';
+    pendingPartyPreselectEpId = null;
+  };
+
+  const nameInput = document.getElementById('party-join-name-input');
+  const createNameInput = document.getElementById('party-create-name-input');
+
+  const prefillPartyNames = () => {
+    const profile = AuthManager.getActiveProfile();
+    const user = AuthManager.getUser();
+    const defaultName = profile?.name || user?.username || localStorage.getItem('kura_party_nickname') || '';
+    if (nameInput && (!nameInput.value || nameInput.value.startsWith('Nakama_'))) {
+      nameInput.value = defaultName;
+    }
+    if (createNameInput && !createNameInput.value) {
+      createNameInput.value = defaultName ? `Sala de ${defaultName}` : '';
+    }
   };
 
   if (navPartyBtn) {
@@ -2657,10 +3654,12 @@ export function setupWatchPartyModal() {
       if (c) c.style.display = 'none';
     });
 
+    prefillPartyNames();
+
     if (tabName === 'create') {
       if (tabCreate) tabCreate.classList.add('active');
       if (contentCreate) contentCreate.style.display = 'block';
-      populatePartyEpisodeSelect();
+      populatePartyEpisodeSelect(pendingPartyPreselectEpId);
     } else if (tabName === 'public') {
       if (tabPublic) tabPublic.classList.add('active');
       if (contentPublic) contentPublic.style.display = 'block';
@@ -2675,93 +3674,166 @@ export function setupWatchPartyModal() {
   if (tabCreate) tabCreate.onclick = () => switchPartyTab('create');
   if (tabPublic) tabPublic.onclick = () => switchPartyTab('public');
 
-  // Populate Episode Select across shows in catalog
-  async function populatePartyEpisodeSelect() {
+  // Build optgroups per anime and season
+  let partyEpisodeSelectGeneration = 0;
+  const buildShowOptgroups = (showTitle, episodes) => {
+    if (!Array.isArray(episodes) || episodes.length === 0) return '';
+    const seasonMap = new Map();
+    episodes.forEach(ep => {
+      const sNum = Number(ep.season_number) || 1;
+      if (!seasonMap.has(sNum)) seasonMap.set(sNum, []);
+      seasonMap.get(sNum).push(ep);
+    });
+
+    let html = '';
+    for (const [sNum, epList] of seasonMap.entries()) {
+      const groupLabel = seasonMap.size > 1 || sNum > 1
+        ? `${showTitle} · Temporada ${sNum}`
+        : showTitle;
+      html += `<optgroup label="${escapeHtmlAttribute(groupLabel)}">`;
+      epList.forEach(ep => {
+        const epNum = ep.episode_number ? `Ep. ${ep.episode_number}` : '';
+        const epTitle = ep.title ? (epNum ? `${epNum}: ${ep.title}` : ep.title) : (epNum || 'Episodio');
+        html += `<option value="${escapeHtmlAttribute(ep.id)}">${escapeHtml(epTitle)}</option>`;
+      });
+      html += '</optgroup>';
+    }
+    return html;
+  };
+
+  // Populate Episode Select across shows in catalog, grouped by anime and season
+  async function populatePartyEpisodeSelect(preferredEpId = null) {
     const select = document.getElementById('party-create-episode-select');
     if (!select) return;
 
+    const currentGen = ++partyEpisodeSelectGeneration;
     select.innerHTML = '<option value="">Cargando episodios disponibles...</option>';
     try {
-      const activeEpId = getActiveEpisodeId();
+      const targetEpId = preferredEpId || pendingPartyPreselectEpId || getActiveEpisodeId();
 
-      // Opened from the player: offer the show being watched, with the current episode preselected
-      if (activeEpId) {
-        const showRes = await fetch(`/api/shows/${encodeURIComponent(getShowIdFromEpisodeId(activeEpId))}`);
-        const showData = showRes.ok ? await showRes.json() : null;
-        const eps = Array.isArray(showData?.episodes) ? showData.episodes : [];
-        if (eps.length > 0) {
-          select.innerHTML = '<option value="">Selecciona un episodio...</option>' +
-            eps.map(ep => `<option value="${escapeHtmlAttribute(ep.id)}">${escapeHtml(ep.title || `Episodio ${ep.episode_number}`)}</option>`).join('');
-          select.value = activeEpId;
-          return;
-        }
-      }
-
-      // If we already have current show episodes loaded in detail view
+      // If opened from show detail view, offer current show episodes grouped by season
       if (currentView === 'detail' && currentShowEpisodes && currentShowEpisodes.length > 0) {
-        select.innerHTML = '<option value="">Selecciona un episodio...</option>' +
-          currentShowEpisodes.map(ep => `<option value="${escapeHtmlAttribute(ep.id)}">${escapeHtml(ep.title || `Episodio ${ep.episode_number}`)}</option>`).join('');
-        if (activeEpId) select.value = activeEpId;
+        const showTitle = currentShowObj?.title || 'Anime actual';
+        let optionsHtml = '<option value="">Selecciona un episodio...</option>';
+        optionsHtml += buildShowOptgroups(showTitle, currentShowEpisodes);
+        if (currentGen !== partyEpisodeSelectGeneration) return;
+        select.innerHTML = optionsHtml;
+        const matchingEp = targetEpId && currentShowEpisodes.some(e => e.id === targetEpId);
+        const selected = matchingEp ? targetEpId : (currentShowEpisodes[0]?.id || '');
+        if (selected) select.value = selected;
         return;
       }
 
+      // If active episode is known from player, load that show's episodes first
+      if (targetEpId) {
+        let showId = getShowIdFromEpisodeId(targetEpId);
+        if (!showId || showId === targetEpId) {
+          showId = String(targetEpId).replace(/_movie$/i, '').replace(/_(?:S\d+_)?E\d+$/i, '');
+        }
+        if (showId) {
+          try {
+            const showRes = await fetch(`/api/shows/${encodeURIComponent(showId)}`);
+            if (currentGen !== partyEpisodeSelectGeneration) return;
+            const showData = showRes.ok ? await showRes.json() : null;
+            const show = showData?.show || showData;
+            const eps = Array.isArray(showData?.episodes) ? showData.episodes : (Array.isArray(show?.episodes) ? show.episodes : []);
+            if (eps.length > 0) {
+              let optionsHtml = '<option value="">Selecciona un episodio...</option>';
+              optionsHtml += buildShowOptgroups(show?.title || showId, eps);
+              if (currentGen !== partyEpisodeSelectGeneration) return;
+              select.innerHTML = optionsHtml;
+              select.value = targetEpId;
+              return;
+            }
+          } catch {
+            // Ignore and fall through to catalog list
+          }
+        }
+      }
+
+      // Catalog view: fetch shows and build grouped select
       const res = await fetch('/api/shows');
+      if (currentGen !== partyEpisodeSelectGeneration) return;
       if (res.ok) {
         const data = await res.json();
         const shows = Array.isArray(data) ? data : (data.shows || []);
         if (shows.length > 0) {
-          const fetchPromises = shows.slice(0, 10).map(s => 
+          const fetchPromises = shows.slice(0, 15).map(s =>
             fetch(`/api/shows/${encodeURIComponent(s.id)}`)
               .then(r => r.ok ? r.json() : null)
               .catch(() => null)
           );
           const results = await Promise.all(fetchPromises);
+          if (currentGen !== partyEpisodeSelectGeneration) return;
           let optionsHtml = '<option value="">Selecciona un episodio...</option>';
           let hasEpisodes = false;
 
           results.forEach((showData, idx) => {
             if (!showData) return;
-            const sTitle = shows[idx].title || 'Anime';
-            const eps = Array.isArray(showData.episodes) ? showData.episodes : [];
+            const sTitle = shows[idx]?.title || showData.title || showData.show?.title || 'Anime';
+            const eps = Array.isArray(showData.episodes) ? showData.episodes : (Array.isArray(showData.show?.episodes) ? showData.show.episodes : []);
             if (eps.length > 0) {
               hasEpisodes = true;
-              optionsHtml += `<optgroup label="${escapeHtmlAttribute(sTitle)}">`;
-              eps.forEach(ep => {
-                optionsHtml += `<option value="${escapeHtmlAttribute(ep.id)}">${escapeHtml(sTitle)} - ${escapeHtml(ep.title || `Ep. ${ep.episode_number}`)}</option>`;
-              });
-              optionsHtml += `</optgroup>`;
+              optionsHtml += buildShowOptgroups(sTitle, eps);
             }
           });
 
           if (hasEpisodes) {
             select.innerHTML = optionsHtml;
-            if (activeEpId) select.value = activeEpId;
+            if (targetEpId) select.value = targetEpId;
             return;
           }
         }
       }
+      if (currentGen !== partyEpisodeSelectGeneration) return;
       select.innerHTML = '<option value="">No hay episodios disponibles</option>';
     } catch {
+      if (currentGen !== partyEpisodeSelectGeneration) return;
       select.innerHTML = '<option value="">Error al cargar episodios</option>';
     }
   }
 
-  // Join by code
+  // Join by code or URL
   const joinBtn = document.getElementById('party-join-submit-btn');
   const codeInput = document.getElementById('party-join-code-input');
-  const nameInput = document.getElementById('party-join-name-input');
   const joinError = document.getElementById('party-join-error');
+
+  if (codeInput) {
+    const handleCodeInput = () => {
+      const extracted = extractWatchPartyCode(codeInput.value);
+      if (extracted && extracted !== codeInput.value && extracted.startsWith('KURA-')) {
+        codeInput.value = extracted;
+      }
+    };
+    codeInput.addEventListener('input', handleCodeInput);
+    codeInput.addEventListener('paste', () => setTimeout(handleCodeInput, 20));
+    codeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (joinBtn) joinBtn.click();
+      }
+    });
+  }
+  if (nameInput) {
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (joinBtn) joinBtn.click();
+      }
+    });
+  }
 
   if (joinBtn) {
     joinBtn.onclick = async () => {
-      const code = codeInput ? codeInput.value.trim().toUpperCase() : '';
+      const rawCode = codeInput ? codeInput.value : '';
+      const code = extractWatchPartyCode(rawCode);
       const name = nameInput ? nameInput.value.trim() : '';
       if (!code) {
         if (joinError) {
-          joinError.textContent = 'Por favor introduce el código de la sala';
+          joinError.textContent = 'Por favor introduce el código o enlace de la sala (ej. KURA-...)';
           joinError.style.display = 'block';
         } else {
-          showToast('Por favor introduce el código de la sala', 'warning');
+          showToast('Por favor introduce el código o enlace de la sala', 'warning');
         }
         return;
       }
@@ -2773,12 +3845,20 @@ export function setupWatchPartyModal() {
 
   // Create room
   const createSubmitBtn = document.getElementById('party-create-submit-btn');
-  const createNameInput = document.getElementById('party-create-name-input');
   const epSelect = document.getElementById('party-create-episode-select');
   const pubCheck = document.getElementById('party-create-public-check');
   const ctrlCheck = document.getElementById('party-create-controls-check');
   const guestsCheck = document.getElementById('party-create-guests-check');
   const createError = document.getElementById('party-create-error');
+
+  if (createNameInput) {
+    createNameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (createSubmitBtn) createSubmitBtn.click();
+      }
+    });
+  }
 
   if (createSubmitBtn) {
     createSubmitBtn.onclick = async () => {
@@ -2906,6 +3986,12 @@ export function setupRouter() {
     const path = routeWithPrefix.replace(/^#/, '') || '/';
     if (typeof trackRouteScroll === 'function') trackRouteScroll(path);
     
+    // Users with an active session but no profile chosen must pass through the profile selector
+    if (path === '/' && AuthManager.isAuthenticated() && !AuthManager.getActiveProfile()) {
+      window.location.hash = '#/profiles';
+      return;
+    }
+
     if (typeof updateActiveNavHighlight === 'function') updateActiveNavHighlight(rawHash);
 
     // The show page's ambient background clip keeps decoding (and downloading) if it is left in the DOM.
@@ -3062,16 +4148,43 @@ export function setupRouter() {
           return;
         }
       }
-      currentView = 'admin';
-      const admView = document.getElementById('admin-view');
-      if (admView) {
-        admView.classList.add('active');
-        admView.style.display = 'flex';
-      }
-      if (typeof initAdminSidebar === 'function') {
-        Promise.resolve(initAdminSidebar()).catch(() => {
-          window.showToast?.('No se pudo cargar el panel de administración. Revisa la conexión.', 'error');
-        });
+      try {
+        if (typeof initAdminSidebar === 'function') {
+          await initAdminSidebar();
+        }
+        const currentActivePath = (typeof window !== 'undefined' && window.location.hash)
+          ? window.location.hash.slice(1).split('?')[0] || '/'
+          : '';
+        if (currentActivePath !== '/admin') {
+          if (typeof stopAdminPolling === 'function') stopAdminPolling();
+          return;
+        }
+        currentView = 'admin';
+        const admView = document.getElementById('admin-view');
+        if (admView) {
+          admView.classList.add('active');
+          admView.style.display = 'flex';
+        }
+      } catch (err) {
+        const currentActivePath = (typeof window !== 'undefined' && window.location.hash)
+          ? window.location.hash.slice(1).split('?')[0] || '/'
+          : '';
+        if (currentActivePath !== '/admin') {
+          // The user already navigated away; ignore stale late chunk failures and do not disrupt the current route/view
+          return;
+        }
+        console.error('[Router] Failed to initialize admin sidebar:', err);
+        const admView = document.getElementById('admin-view');
+        if (admView) {
+          admView.classList.remove('active');
+          admView.style.display = 'none';
+        }
+        if (typeof showToast === 'function') {
+          showToast('No se pudo cargar el panel de administración. Revisa la conexión.', 'error');
+        } else if (typeof window !== 'undefined' && typeof window.showToast === 'function') {
+          window.showToast('No se pudo cargar el panel de administración. Revisa la conexión.', 'error');
+        }
+        window.location.hash = '#/';
       }
     } else if (path === '/profiles') {
       currentView = 'profiles';
@@ -3175,17 +4288,70 @@ function showGenreList(show) {
 
 // Home toolbar state (status chips, sort chips, genre pills). The markup shipped without any
 // handlers, so the filters looked clickable but did nothing.
-const catalogFilters = { status: '', sort: 'popular', genre: 'all' };
+const catalogFilters = { status: '', sort: 'popular', genre: 'all', unstarted: false };
 let catalogShows = [];
 let catalogHistoryMap = new Map();
 let catalogToolbarBound = false;
+let railControlsBound = false;
+
+async function ensureCatalogHistoryLoaded(force = false) {
+  const { activeUser, profileName, token, hasProfile } = getUserAndProfile();
+  const key = hasProfile ? `${activeUser}:${profileName}` : 'guest';
+  if (!force && profileHistoryLoadedKey === key && profileHistoryShowIds !== null) {
+    return true;
+  }
+  if (!hasProfile) {
+    profileHistoryShowIds = new Set();
+    profileHistoryLoadedKey = key;
+    return true;
+  }
+  try {
+    const res = await fetch(`/api/history?username=${encodeURIComponent(activeUser)}&profile_name=${encodeURIComponent(profileName)}`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (!res.ok) {
+      showToast('Historial no disponible', 'error');
+      return false;
+    }
+    const data = await res.json();
+    const started = new Set();
+    if (Array.isArray(data)) {
+      data.forEach(item => {
+        const prog = Number(item.progress_seconds || item.progress || 0);
+        const comp = Boolean(item.completed);
+        if ((prog > 0 || comp) && item.show_id) {
+          started.add(String(item.show_id));
+        }
+      });
+    }
+    profileHistoryShowIds = started;
+    profileHistoryLoadedKey = key;
+    return true;
+  } catch {
+    showToast('Historial no disponible', 'error');
+    return false;
+  }
+}
 
 function syncCatalogToolbar() {
   document.querySelectorAll('.catalog-toolbar .filter-chip').forEach(chip => {
+    if (chip.dataset.filter === 'unstarted') {
+      const on = Boolean(catalogFilters.unstarted);
+      chip.classList.toggle('active', on);
+      chip.setAttribute('aria-pressed', String(on));
+      return;
+    }
     const on = (chip.dataset.status || '') === catalogFilters.status;
     chip.classList.toggle('active', on);
     chip.setAttribute('aria-pressed', String(on));
   });
+
+  const sortSelect = document.getElementById('catalog-sort-select');
+  if (sortSelect) sortSelect.value = catalogFilters.sort || 'popular';
+
+  const genreSelect = document.getElementById('catalog-genre-select');
+  if (genreSelect) genreSelect.value = catalogFilters.genre || 'all';
+
   document.querySelectorAll('.catalog-toolbar .sort-chip').forEach(chip => {
     const on = chip.dataset.sort === catalogFilters.sort;
     chip.classList.toggle('active', on);
@@ -3198,18 +4364,28 @@ function syncCatalogToolbar() {
   });
 }
 
-/** Genre pills come from the genres actually present in the library, not a fixed list. */
+/** Genre select options and pills come from the genres actually present in the library. */
 function renderGenrePills(shows) {
-  const rail = document.querySelector('.catalog-toolbar .genre-pill-rail');
-  if (!rail) return;
   const genres = [...new Set(shows.flatMap(showGenreList))]
     .sort((a, b) => genreLabel(a).localeCompare(genreLabel(b), 'es'));
   if (catalogFilters.genre !== 'all' && !genres.includes(catalogFilters.genre)) catalogFilters.genre = 'all';
-  rail.innerHTML = [`<button type="button" class="genre-pill" data-genre="all">Todos</button>`]
-    .concat(genres.map(g => `<button type="button" class="genre-pill" data-genre="${escapeHtmlAttribute(g)}">${escapeHtml(genreLabel(g))}</button>`))
-    .join('');
-  // A single genre shared by every title filters nothing; hide the rail then.
-  rail.style.display = genres.length > 1 ? '' : 'none';
+
+  const genreSelect = document.getElementById('catalog-genre-select');
+  if (genreSelect) {
+    const opts = ['<option value="all">Todos los géneros</option>']
+      .concat(genres.map(g => `<option value="${escapeHtmlAttribute(g)}">${escapeHtml(genreLabel(g))}</option>`))
+      .join('');
+    genreSelect.innerHTML = opts;
+    genreSelect.value = catalogFilters.genre;
+  }
+
+  const rail = document.querySelector('.catalog-toolbar .genre-pill-rail');
+  if (rail) {
+    rail.innerHTML = [`<button type="button" class="genre-pill" data-genre="all">Todos</button>`]
+      .concat(genres.map(g => `<button type="button" class="genre-pill" data-genre="${escapeHtmlAttribute(g)}">${escapeHtml(genreLabel(g))}</button>`))
+      .join('');
+    rail.style.display = genres.length > 1 ? '' : 'none';
+  }
 }
 
 function filteredCatalogShows() {
@@ -3221,6 +4397,7 @@ function filteredCatalogShows() {
     if (catalogFilters.status === 'airing' && show.status !== 'airing') return false;
     if (catalogFilters.status === 'completed' && show.status !== 'finished' && show.status !== 'completed') return false;
     if (catalogFilters.genre !== 'all' && !showGenreList(show).includes(catalogFilters.genre)) return false;
+    if (catalogFilters.unstarted && profileHistoryShowIds && profileHistoryShowIds.has(String(show.id))) return false;
     return true;
   });
   if (catalogFilters.sort === 'rating') {
@@ -3238,12 +4415,42 @@ function renderCatalogGrid() {
   const list = filteredCatalogShows();
   if (list.length === 0) {
     grid.innerHTML = catalogSearchQuery
-      ? `<div class="catalog-filter-empty"><p>No encontramos “${escapeHtml(catalogSearchQuery)}” en tu biblioteca.</p></div>`
+      ? `
+      <div class="empty-state-card col-span-all">
+        <img src="/assets/illustrations/empty_search.svg" alt="" class="empty-state-img">
+        <h3>Sin resultados</h3>
+        <p>No encontramos ningún anime que coincida con “<strong>${escapeHtml(catalogSearchQuery)}</strong>”.</p>
+        <button type="button" class="btn btn-primary" id="btn-clear-search-query"><i data-lucide="compass"></i> Explorar Catálogo</button>
+      </div>`
       : `
-      <div class="catalog-filter-empty">
-        <p>No hay títulos con estos filtros.</p>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-catalog-filters">Quitar filtros</button>
+      <div class="empty-state-card col-span-all">
+        <img src="/assets/illustrations/empty_search.svg" alt="" class="empty-state-img">
+        <h3>No hay títulos disponibles</h3>
+        <p>No encontramos ningún anime con los filtros seleccionados.</p>
+        <button type="button" class="btn btn-primary" id="btn-clear-catalog-filters"><i data-lucide="compass"></i> Explorar Catálogo</button>
       </div>`;
+    const btnClearQuery = document.getElementById('btn-clear-search-query');
+    if (btnClearQuery) {
+      btnClearQuery.onclick = () => {
+        catalogSearchQuery = '';
+        const searchInput = document.getElementById('search-input');
+        if (searchInput) searchInput.value = '';
+        renderCatalogGrid();
+      };
+    }
+    const btnClearFilters = document.getElementById('btn-clear-catalog-filters');
+    if (btnClearFilters) {
+      btnClearFilters.onclick = () => {
+        catalogFilters.status = 'all';
+        catalogFilters.genre = 'all';
+        catalogFilters.sort = 'recent';
+        catalogFilters.unstarted = false;
+        catalogSearchQuery = '';
+        const searchInput = document.getElementById('search-input');
+        if (searchInput) searchInput.value = '';
+        renderCatalogGrid();
+      };
+    }
   } else {
     grid.innerHTML = list.map(s => createShowCardHTML(s, catalogHistoryMap)).join('');
   }
@@ -3271,18 +4478,48 @@ function bindCatalogToolbar() {
   const toolbar = document.querySelector('.catalog-toolbar');
   if (!toolbar) return;
   catalogToolbarBound = true;
-  toolbar.addEventListener('click', (e) => {
+  toolbar.addEventListener('click', async (e) => {
     const chip = e.target.closest('.filter-chip, .sort-chip, .genre-pill');
     if (!chip) return;
+    if (chip.dataset.filter === 'unstarted') {
+      if (!catalogFilters.unstarted) {
+        const ok = await ensureCatalogHistoryLoaded(true);
+        if (!ok) return;
+        catalogFilters.unstarted = true;
+      } else {
+        catalogFilters.unstarted = false;
+      }
+      renderCatalogGrid();
+      return;
+    }
     if (chip.classList.contains('filter-chip')) catalogFilters.status = chip.dataset.status || '';
     else if (chip.classList.contains('sort-chip')) catalogFilters.sort = chip.dataset.sort || 'popular';
     else catalogFilters.genre = chip.dataset.genre || 'all';
     renderCatalogGrid();
   });
+
+  const sortSelect = toolbar.querySelector('#catalog-sort-select');
+  if (sortSelect) {
+    sortSelect.addEventListener('change', () => {
+      catalogFilters.sort = sortSelect.value || 'popular';
+      renderCatalogGrid();
+    });
+  }
+
+  const genreSelect = toolbar.querySelector('#catalog-genre-select');
+  if (genreSelect) {
+    genreSelect.addEventListener('change', () => {
+      catalogFilters.genre = genreSelect.value || 'all';
+      renderCatalogGrid();
+    });
+  }
+
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#btn-clear-catalog-filters')) return;
     catalogFilters.status = '';
     catalogFilters.genre = 'all';
+    catalogFilters.unstarted = false;
+    catalogFilters.sort = 'popular';
     renderCatalogGrid();
   });
 }
@@ -3298,11 +4535,61 @@ function applyCatalogSearch() {
   });
 }
 
+export function syncRailNavButtons() {
+  document.querySelectorAll('.rail-container').forEach(container => {
+    const rail = container.querySelector('.continue-watching-rail, .recommendation-rail, .content-rail, .new-releases-rail');
+    if (!rail) return;
+    const prevBtn = container.querySelector('.rail-prev');
+    const nextBtn = container.querySelector('.rail-next');
+    if (prevBtn) prevBtn.classList.toggle('is-disabled', rail.scrollLeft <= 6);
+    if (nextBtn) nextBtn.classList.toggle('is-disabled', rail.scrollWidth <= rail.clientWidth + 8 || rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 8);
+  });
+}
+
+function bindRailControls() {
+  if (railControlsBound) return;
+  railControlsBound = true;
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('.rail-nav-btn');
+    if (!btn || btn.classList.contains('is-disabled')) return;
+    const container = btn.closest('.rail-container');
+    if (!container) return;
+    const rail = container.querySelector('.continue-watching-rail, .recommendation-rail, .content-rail, .new-releases-rail');
+    if (!rail) return;
+    const isNext = btn.classList.contains('rail-next');
+    const scrollStep = Math.max(260, Math.floor(rail.clientWidth * 0.75));
+    rail.scrollBy({ left: isNext ? scrollStep : -scrollStep, behavior: 'smooth' });
+  });
+
+  document.addEventListener('scroll', (e) => {
+    const rail = e.target;
+    if (!rail || !rail.classList || !(rail.classList.contains('continue-watching-rail') || rail.classList.contains('recommendation-rail') || rail.classList.contains('content-rail') || rail.classList.contains('new-releases-rail'))) return;
+    const container = rail.closest('.rail-container');
+    if (!container) return;
+    const prevBtn = container.querySelector('.rail-prev');
+    const nextBtn = container.querySelector('.rail-next');
+    if (prevBtn) prevBtn.classList.toggle('is-disabled', rail.scrollLeft <= 6);
+    if (nextBtn) nextBtn.classList.toggle('is-disabled', rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 8);
+  }, { capture: true, passive: true });
+}
+
 async function initCatalogView(filterType = 'all') {
   const heroContainer = document.getElementById('hero-carousel-container');
   const heroWrapper = document.getElementById('hero-carousel-wrapper');
   const dashboardSections = document.getElementById('dashboard-sections');
   const generation = navigationGeneration;
+
+  if (dashboardSections && !dashboardSections.children.length) {
+    dashboardSections.innerHTML = `
+      <section class="catalog-section" aria-busy="true" aria-label="Cargando catálogo">
+        <div class="skeleton-line skeleton-heading"></div>
+        <div class="shows-grid">
+          ${renderCardSkeletonGrid(10)}
+        </div>
+      </section>
+    `;
+  }
 
   try {
     let shows = await loadCatalog();
@@ -3315,6 +4602,7 @@ async function initCatalogView(filterType = 'all') {
     catalogFilters.status = filterType === 'airing' ? 'airing' : '';
     catalogFilters.genre = 'all';
     catalogFilters.sort = 'popular';
+    catalogFilters.unstarted = false;
 
     // Continue Watching (history is per profile, so guests have none server-side)
     const { activeUser, profileName, token, hasProfile } = getUserAndProfile();
@@ -3350,10 +4638,20 @@ async function initCatalogView(filterType = 'all') {
         resumeByShow.set(key, { episodeId: item.episode_id, label });
       });
       mountHeroCarousel(heroContainer, pickHeroShows(shows), (show, index) => renderBillboardHero(show, index, resumeByShow.get(String(show.id)) || null));
+
     }
 
     if (dashboardSections) {
+      // Cards show the progress of the episode "Continuar viendo" points at; playShow() opens it.
+      catalogHistoryMap = new Map();
+      continueItems.forEach(item => {
+        const key = String(item.show_id || '');
+        if (key && !catalogHistoryMap.has(key)) catalogHistoryMap.set(key, item);
+      });
+
       const continueHtml = renderContinueWatching(continueItems);
+      const airingShows = shows.filter(s => s.status === 'airing');
+      const newReleasesHtml = (!filterType || filterType === 'all') ? renderNewReleases(airingShows) : '';
       const sectionTitle = filterType === 'movie'
         ? 'Películas Disponibles'
         : (filterType === 'airing' ? 'En Emisión en tu Biblioteca' : 'Catálogo Completo');
@@ -3363,18 +4661,14 @@ async function initCatalogView(filterType = 'all') {
           <div class="shows-grid" id="catalog-grid"></div>
         </section>
       `;
-      dashboardSections.innerHTML = continueHtml + renderRecommendations(recommendationGroups) + catalogHtml;
+      dashboardSections.innerHTML = continueHtml + newReleasesHtml + renderRecommendations(recommendationGroups) + catalogHtml;
 
-      // Cards show the progress of the episode "Continuar viendo" points at; playShow() opens it.
-      catalogHistoryMap = new Map();
-      continueItems.forEach(item => {
-        const key = String(item.show_id || '');
-        if (key && !catalogHistoryMap.has(key)) catalogHistoryMap.set(key, item);
-      });
       catalogShows = shows;
       renderGenrePills(shows);
       bindCatalogToolbar();
+      bindRailControls();
       renderCatalogGrid();
+      syncRailNavButtons();
     }
 
     if (typeof lucide !== 'undefined') lucide.createIcons();
@@ -3421,6 +4715,14 @@ async function loadCalendarView() {
     renderCalendarDay(day);
   };
 
+  // The first load asks AniList and can take seconds: mark today and say so instead of an empty "Lunes".
+  const calendarGrid = document.getElementById('calendar-grid-content');
+  const hasCalendarData = () => Object.keys(calendarDataCache || {}).length > 0;
+  selectDay(CALENDAR_DAYS.includes(todayDay) ? todayDay : 'Monday');
+  if (calendarGrid && !hasCalendarData()) {
+    calendarGrid.innerHTML = '<div class="empty-state">Cargando los estrenos de la semana…</div>';
+  }
+
   await fetchCalendar();
   renderCalendarTabCounts();
 
@@ -3458,6 +4760,9 @@ async function loadCalendarView() {
 
   const initialDay = CALENDAR_DAYS.includes(todayDay) ? todayDay : 'Monday';
   selectDay(initialDay);
+  if (calendarGrid && !hasCalendarData()) {
+    calendarGrid.innerHTML = '<div class="empty-state">No se pudo cargar el calendario. Prueba con «Actualizar».</div>';
+  }
   if (dayTabs) {
     // On phones the tab rail scrolls; weekend days started off-screen with nothing selected in view.
     const activeTab = dayTabs.querySelector('.day-tab.active');
@@ -3513,7 +4818,14 @@ async function renderGenresView(activeGenre = '') {
   if (catalogTitle) catalogTitle.textContent = genreLabel(activeGenre);
   catalogGrid.innerHTML = matching.length > 0
     ? matching.map(show => createShowCardHTML(show)).join('')
-    : '<div class="empty-state">No hay títulos con este género.</div>';
+    : `
+      <div class="empty-state-card col-span-all">
+        <img src="/assets/illustrations/empty_search.svg" alt="" class="empty-state-img">
+        <h3>No hay títulos en ${escapeHtml(genreLabel(activeGenre))}</h3>
+        <p>No encontramos ningún anime en este género en tu biblioteca.</p>
+        <a href="#/" class="btn btn-primary"><i data-lucide="compass"></i> Explorar Catálogo</a>
+      </div>
+    `;
   if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
@@ -3525,6 +4837,7 @@ async function loadSettingsView() {
   const presetSelect = document.getElementById('pref-audio-preset');
   const skipIntroToggle = document.getElementById('autoSkipIntroToggle');
   const autoPlayNextToggle = document.getElementById('autoPlayNextToggle');
+  const spoilerFreeToggle = document.getElementById('spoilerFreeToggle');
   const notifToggle = document.getElementById('notificationsToggle');
   const saveSuccessToast = document.getElementById('settings-save-success');
 
@@ -3536,8 +4849,8 @@ async function loadSettingsView() {
       })
       : null;
     const localPrefs = {
-      preferred_audio_language: localStorage.getItem('kurastream_preferred_audio_language') || undefined,
-      preferred_subtitle_language: localStorage.getItem('kurastream_preferred_subtitle_language') || undefined,
+      preferred_audio_language: localStorage.getItem(AuthManager.langPrefKey('audio')) || undefined,
+      preferred_subtitle_language: localStorage.getItem(AuthManager.langPrefKey('sub')) || undefined,
       audio_boost: localStorage.getItem('kura_audio_boost') || undefined,
       audio_preset: localStorage.getItem('kura_audio_preset') || undefined,
       auto_skip_intro: localStorage.getItem('kurastream_auto_skip_intro') === 'true',
@@ -3547,8 +4860,8 @@ async function loadSettingsView() {
     const data = (res && res.ok) ? await res.json() : (hasProfile ? null : { preferences: localPrefs });
     if (data) {
       const prefs = data.preferences || data;
-      if (audioLangSelect) audioLangSelect.value = prefs.preferred_audio_language || 'default';
-      if (subLangSelect) subLangSelect.value = prefs.preferred_subtitle_language || 'default';
+      setSelectKeepingUnknown(audioLangSelect, prefs.preferred_audio_language || 'default');
+      setSelectKeepingUnknown(subLangSelect, prefs.preferred_subtitle_language || 'default');
       if (boostSelect) boostSelect.value = String(prefs.audio_boost || 100);
       if (presetSelect) presetSelect.value = prefs.audio_preset || 'flat';
       if (skipIntroToggle) skipIntroToggle.checked = Boolean(prefs.auto_skip_intro);
@@ -3566,8 +4879,8 @@ async function loadSettingsView() {
     const headers = { 'Content-Type': 'application/json' };
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
-    const existingAudio = (window.userPreferences && window.userPreferences.preferred_audio_language) || localStorage.getItem('kura_pref_audio_lang') || 'default';
-    const existingSub = (window.userPreferences && window.userPreferences.preferred_subtitle_language) || localStorage.getItem('kura_pref_sub_lang') || 'default';
+    const existingAudio = (window.userPreferences && window.userPreferences.preferred_audio_language) || localStorage.getItem(AuthManager.langPrefKey('audio')) || 'default';
+    const existingSub = (window.userPreferences && window.userPreferences.preferred_subtitle_language) || localStorage.getItem(AuthManager.langPrefKey('sub')) || 'default';
 
     const payload = {
       username: activeUser,
@@ -3595,12 +4908,10 @@ async function loadSettingsView() {
         localStorage.setItem('kurastream_auto_skip_intro', String(skipIntroToggle ? skipIntroToggle.checked : false));
         localStorage.setItem('kurastream_auto_play_next', String(autoPlayNextToggle ? autoPlayNextToggle.checked : true));
         if (audioLangSelect) {
-          localStorage.setItem('kurastream_preferred_audio_language', audioLangSelect.value);
-          localStorage.setItem('kura_pref_audio_lang', audioLangSelect.value);
+          localStorage.setItem(AuthManager.langPrefKey('audio'), audioLangSelect.value);
         }
         if (subLangSelect) {
-          localStorage.setItem('kurastream_preferred_subtitle_language', subLangSelect.value);
-          localStorage.setItem('kura_pref_sub_lang', subLangSelect.value);
+          localStorage.setItem(AuthManager.langPrefKey('sub'), subLangSelect.value);
         }
         localStorage.setItem('kura_audio_boost', String(boostSelect ? boostSelect.value : 100));
         localStorage.setItem('kura_audio_preset', presetSelect ? presetSelect.value : 'flat');
@@ -3626,6 +4937,44 @@ async function loadSettingsView() {
   if (presetSelect) presetSelect.onchange = savePreferences;
   if (skipIntroToggle) skipIntroToggle.onchange = savePreferences;
   if (autoPlayNextToggle) autoPlayNextToggle.onchange = savePreferences;
+  // Spoiler-free mode is a per-profile setting stored on this device only: it must not depend on the API.
+  if (spoilerFreeToggle) {
+    spoilerFreeToggle.checked = AuthManager.isSpoilerFree();
+    spoilerFreeToggle.onchange = () => AuthManager.setSpoilerFree(spoilerFreeToggle.checked);
+  }
+
+  // Theme and accent are per-device, like the performance mode below.
+  const themeSelect = document.getElementById('themeSelect');
+  if (themeSelect) {
+    themeSelect.value = ThemeManager.getTheme();
+    themeSelect.onchange = () => {
+      ThemeManager.setTheme(themeSelect.value);
+    };
+  }
+
+  const accentPicker = document.getElementById('accentPicker');
+  if (accentPicker) {
+    const currentAccent = ThemeManager.getAccent();
+    const updateAccentButtons = (selectedAccent) => {
+      const buttons = accentPicker.querySelectorAll('.accent-swatch');
+      buttons.forEach(btn => {
+        const isMatch = btn.dataset.accent === selectedAccent;
+        btn.classList.toggle('active', isMatch);
+        btn.setAttribute('aria-checked', String(isMatch));
+      });
+    };
+    updateAccentButtons(currentAccent);
+
+    const buttons = accentPicker.querySelectorAll('.accent-swatch');
+    buttons.forEach(btn => {
+      btn.onclick = () => {
+        const accent = btn.dataset.accent;
+        if (!accent) return;
+        ThemeManager.setAccent(accent);
+        updateAccentButtons(accent);
+      };
+    });
+  }
 
   // Visual performance mode is a per-device choice (an old PC and a phone differ), so it lives
   // in localStorage rather than in the synced profile preferences.
@@ -3646,6 +4995,117 @@ async function loadSettingsView() {
     };
   }
   if (notifToggle) notifToggle.onchange = savePreferences;
+  bindSettingsExtras();
+}
+
+/** The player saves whatever language a track had (fra, ita…): show it instead of a blank select. */
+function setSelectKeepingUnknown(select, value) {
+  if (!select) return;
+  if (![...select.options].some(opt => opt.value === value)) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = `Otro (${value})`;
+    select.appendChild(opt);
+  }
+  select.value = value;
+}
+
+/** Profile row, section jump buttons, "Liberar espacio" and logout on the settings page. */
+function bindSettingsExtras() {
+  const isAuth = AuthManager.isAuthenticated();
+  const user = AuthManager.getUser();
+  const profile = AuthManager.getActiveProfile();
+  const nameEl = document.getElementById('settings-profile-name');
+  const avatarEl = document.getElementById('settings-profile-avatar');
+  const switchBtn = document.querySelector('.settings-profile-switch');
+  const subtitleEl = nameEl?.parentElement?.querySelector('small');
+
+  if (profile && profile.name) {
+    if (nameEl) nameEl.textContent = profile.name;
+    if (subtitleEl) subtitleEl.textContent = 'Perfil activo';
+    if (switchBtn) {
+      switchBtn.innerHTML = '<i data-lucide="users"></i> Cambiar perfil';
+      switchBtn.setAttribute('href', '#/profiles');
+      switchBtn.onclick = null;
+    }
+    if (avatarEl) {
+      const avatar = profile.avatar || '';
+      avatarEl.textContent = avatar ? '' : profile.name.trim().charAt(0).toUpperCase();
+      avatarEl.style.backgroundImage = avatar ? cssUrl(avatar) : '';
+      avatarEl.style.backgroundColor = profile.color || '';
+    }
+  } else if (isAuth && user) {
+    if (nameEl) nameEl.textContent = 'Sin perfil elegido';
+    if (subtitleEl) subtitleEl.textContent = `Cuenta: ${user.username}`;
+    if (switchBtn) {
+      switchBtn.innerHTML = '<i data-lucide="users"></i> Elegir perfil';
+      switchBtn.setAttribute('href', '#/profiles');
+      switchBtn.onclick = null;
+    }
+    if (avatarEl) {
+      avatarEl.textContent = (user.username || 'U').trim().charAt(0).toUpperCase();
+      avatarEl.style.backgroundImage = '';
+      avatarEl.style.backgroundColor = 'var(--accent-color)';
+    }
+  } else {
+    if (nameEl) nameEl.textContent = 'Invitado';
+    if (subtitleEl) subtitleEl.textContent = 'Sesión no iniciada';
+    if (switchBtn) {
+      switchBtn.innerHTML = '<i data-lucide="user"></i> Iniciar Sesión';
+      switchBtn.setAttribute('href', '#');
+      switchBtn.onclick = (e) => {
+        e.preventDefault();
+        openAuthModal('login');
+      };
+    }
+    if (avatarEl) {
+      avatarEl.textContent = '?';
+      avatarEl.style.backgroundImage = '';
+      avatarEl.style.backgroundColor = '';
+    }
+  }
+  if (typeof lucide !== 'undefined' && typeof lucide.createIcons === 'function') {
+    lucide.createIcons();
+  }
+
+  const navButtons = [...document.querySelectorAll('.settings-nav-btn')];
+  navButtons.forEach((btn) => {
+    btn.onclick = () => {
+      const target = document.getElementById(btn.dataset.settingsTarget);
+      if (!target) return;
+      navButtons.forEach(other => other.classList.toggle('is-active', other === btn));
+      target.scrollIntoView({ behavior: document.documentElement.classList.contains('perf-lite') ? 'auto' : 'smooth', block: 'start' });
+    };
+  });
+
+  const sizeEl = document.getElementById('settings-cache-size');
+  if (sizeEl && navigator.storage && typeof navigator.storage.estimate === 'function') {
+    navigator.storage.estimate().then(({ usage }) => {
+      if (usage > 0) sizeEl.textContent = `Ahora ocupa unos ${usage >= 1048576 ? `${Math.round(usage / 1048576)} MB` : `${Math.max(1, Math.round(usage / 1024))} KB`}.`;
+    }).catch(() => { /* not available */ });
+  }
+
+  const clearBtn = document.getElementById('settings-clear-cache-btn');
+  if (clearBtn) {
+    clearBtn.onclick = async () => {
+      clearBtn.disabled = true;
+      try {
+        if (window.caches && typeof caches.keys === 'function') {
+          const keys = await caches.keys();
+          await Promise.all(keys.map(key => caches.delete(key)));
+        }
+        showToast('Caché borrada. Recargando…', 'success');
+        setTimeout(() => window.location.reload(), 800);
+      } catch (err) {
+        console.warn('Cache clear failed:', err);
+        clearBtn.disabled = false;
+        showToast('No se pudo borrar la caché de este navegador', 'error');
+      }
+    };
+  }
+
+  const logoutBtn = document.getElementById('settings-logout-btn');
+  if (logoutBtn) logoutBtn.onclick = () => AuthManager.logout();
 }
 
 let isProfileManageMode = false;
@@ -3653,8 +5113,7 @@ let currentEditingAvatar = '';
 let currentEditingColor = '#818CF8';
 
 /**
- * Asks for the profile's current 4-digit PIN in an accessible dialog (it used to be window.prompt, which shows the
- * digits in clear text and cannot be styled or read well by assistive technology).
+ * Asks for the profile's current PIN in an accessible dialog (4 to 6 digits).
  * Resolves with the PIN, or null when cancelled.
  */
 function askCurrentProfilePin(profile) {
@@ -3667,8 +5126,9 @@ function askCurrentProfilePin(profile) {
       <form class="pin-modal pin-modal-compact" novalidate>
         <h3 class="modal-title">PIN actual</h3>
         <p class="pin-profile-name">${escapeHtml(profile.name || '')}</p>
-        <input type="password" class="input-text" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" aria-label="PIN actual de 4 dígitos">
-        <div class="login-error-msg" role="alert" style="display: none;">El PIN debe contener exactamente 4 dígitos</div>
+        <input type="password" class="input-text pin-single-input" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" aria-label="PIN actual (4 a 6 dígitos)" placeholder="PIN de 4 a 6 dígitos">
+        <p class="pin-format-hint">Introduce de 4 a 6 dígitos</p>
+        <div class="login-error-msg" role="alert" style="display: none;">El PIN debe contener entre 4 y 6 dígitos numéricos</div>
         <div class="pin-buttons pin-buttons-end">
           <button type="button" class="btn btn-secondary" data-dialog-close>Cancelar</button>
           <button type="submit" class="btn btn-primary">Continuar</button>
@@ -3684,11 +5144,17 @@ function askCurrentProfilePin(profile) {
       resolve(value);
     };
     overlay.querySelector('[data-dialog-close]').addEventListener('click', () => finish(null));
+    input.addEventListener('input', () => {
+      error.style.display = 'none';
+      input.removeAttribute('aria-invalid');
+    });
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       const pin = input.value.trim();
-      if (!/^\d{4}$/.test(pin)) {
+      if (!/^\d{4,6}$/.test(pin)) {
+        error.textContent = 'El PIN debe contener entre 4 y 6 dígitos numéricos';
         error.style.display = 'block';
+        input.setAttribute('aria-invalid', 'true');
         input.focus();
         return;
       }
@@ -3862,7 +5328,14 @@ export function openProfileEditModal(mode = 'create', profile = null) {
   const dailyLimitInput = document.getElementById('profile-daily-limit-input');
   if (maxRatingInput) maxRatingInput.value = (isEdit && profile.max_rating) || '';
   if (dailyLimitInput) dailyLimitInput.value = (isEdit && profile.daily_limit_minutes) || '';
-  if (pinInput) pinInput.value = '';
+  if (pinInput) {
+    pinInput.value = '';
+    pinInput.removeAttribute('aria-invalid');
+    pinInput.oninput = () => {
+      if (errorDiv) errorDiv.style.display = 'none';
+      pinInput.removeAttribute('aria-invalid');
+    };
+  }
   // The API could always clear a PIN (remove_pin), but there was no way to ask for it.
   const removePinRow = document.getElementById('profile-remove-pin-row');
   const removePinInput = document.getElementById('profile-remove-pin-input');
@@ -4068,10 +5541,14 @@ export function openProfileEditModal(mode = 'create', profile = null) {
         payload.remove_pin = 1;
       }
       if (pinVal) {
-        if (!/^\d{4}$/.test(pinVal)) {
+        if (!/^\d{4,6}$/.test(pinVal)) {
           if (errorDiv) {
-            errorDiv.textContent = 'El PIN debe contener exactamente 4 dígitos';
+            errorDiv.textContent = 'El PIN debe contener entre 4 y 6 dígitos numéricos';
             errorDiv.style.display = 'block';
+          }
+          if (pinInput) {
+            pinInput.setAttribute('aria-invalid', 'true');
+            pinInput.focus();
           }
           saveBtn.disabled = false;
           return;
@@ -4129,22 +5606,27 @@ export function openProfileEditModal(mode = 'create', profile = null) {
 
 export function openPinModal(profile) {
   const modal = document.getElementById('pin-entry-modal');
+  const form = document.getElementById('pin-entry-form') || (modal ? modal.querySelector('form') : null);
   const nameEl = document.getElementById('pin-entry-profile-name');
   const errorEl = document.getElementById('pin-entry-error');
   const cancelBtn = document.getElementById('btn-cancel-pin');
-  const digit1 = document.getElementById('pin-digit-1');
-  const digit2 = document.getElementById('pin-digit-2');
-  const digit3 = document.getElementById('pin-digit-3');
-  const digit4 = document.getElementById('pin-digit-4');
-  const digits = [digit1, digit2, digit3, digit4].filter(Boolean);
+  const input = document.getElementById('pin-entry-input') || (modal ? modal.querySelector('input[type="password"]') : null);
+  const submitBtn = document.getElementById('btn-submit-pin') || (modal ? modal.querySelector('button[type="submit"]') : null);
 
   if (!modal) return;
   modal.style.display = 'flex';
   if (nameEl) nameEl.textContent = profile.name || '';
   if (errorEl) errorEl.style.display = 'none';
 
-  digits.forEach(d => { d.value = ''; });
-  if (digit1) digit1.focus();
+  if (input) {
+    input.value = '';
+    input.removeAttribute('aria-invalid');
+    input.focus();
+    input.oninput = () => {
+      if (errorEl) errorEl.style.display = 'none';
+      input.removeAttribute('aria-invalid');
+    };
+  }
 
   if (cancelBtn) {
     cancelBtn.onclick = () => {
@@ -4152,50 +5634,45 @@ export function openPinModal(profile) {
     };
   }
 
-  digits.forEach((d, idx) => {
-    d.oninput = async () => {
-      if (d.value.length >= 1) {
-        d.value = d.value.slice(-1);
-        if (idx < digits.length - 1) {
-          digits[idx + 1].focus();
-        } else {
-          const pin = digits.map(input => input.value).join('');
-          if (pin.length === 4) {
-            try {
-              await AuthManager.selectProfile(profile.id, pin);
-              modal.style.display = 'none';
-              showToast('Perfil seleccionado', 'success');
-              window.location.hash = '#/';
-              window.location.reload();
-            } catch (err) {
-              if (errorEl) {
-                errorEl.textContent = err.message || 'PIN incorrecto';
-                errorEl.style.display = 'block';
-              }
-              digits.forEach(inp => { inp.value = ''; });
-              if (digits[0]) digits[0].focus();
-            }
-          }
-        }
+  const handleSubmit = async (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    if (!input) return;
+    const pin = input.value.trim();
+    if (!/^\d{4,6}$/.test(pin)) {
+      if (errorEl) {
+        errorEl.textContent = 'El PIN debe contener entre 4 y 6 dígitos numéricos';
+        errorEl.style.display = 'block';
       }
-    };
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+      return;
+    }
 
-    d.onkeydown = (e) => {
-      if (e.key === 'Backspace' && !d.value && idx > 0) {
-        digits[idx - 1].focus();
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await AuthManager.selectProfile(profile.id, pin);
+      modal.style.display = 'none';
+      showToast('Perfil seleccionado', 'success');
+      window.location.hash = '#/';
+      window.location.reload();
+    } catch (err) {
+      if (errorEl) {
+        errorEl.textContent = err.message || 'PIN incorrecto';
+        errorEl.style.display = 'block';
       }
-    };
+      input.setAttribute('aria-invalid', 'true');
+      input.value = '';
+      input.focus();
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  };
 
-    // Pasting "1234" (from a password manager or a message) fills every box.
-    d.onpaste = (e) => {
-      const pasted = ((e.clipboardData || window.clipboardData)?.getData('text') || '').replace(/\D/g, '').slice(0, digits.length);
-      if (pasted.length < 2) return;
-      e.preventDefault();
-      pasted.split('').forEach((char, i) => { if (digits[i]) digits[i].value = char; });
-      digits[Math.min(pasted.length, digits.length) - 1].focus();
-      digits[Math.min(pasted.length, digits.length) - 1].dispatchEvent(new Event('input'));
-    };
-  });
+  if (form) {
+    form.onsubmit = handleSubmit;
+  } else if (submitBtn) {
+    submitBtn.onclick = handleSubmit;
+  }
 }
 
 export async function loadProfilesView() {
@@ -4242,30 +5719,39 @@ export async function loadProfilesView() {
         : `data-bg-color="${escapeHtmlAttribute(p.color || '#818CF8')}"`;
       const initial = p.avatar ? '' : escapeHtml((p.name || 'P')[0].toUpperCase());
       const editBadgeHtml = isProfileManageMode ? `
-        <div class="profile-edit-badge">
+        <div class="profile-edit-badge" aria-hidden="true">
           <i data-lucide="pencil" style="width: 14px; height: 14px;"></i>
         </div>
       ` : '';
 
       return `
-        <button type="button" class="profile-card ${isProfileManageMode ? 'profile-card-manage' : ''}" data-profile-id="${escapeHtmlAttribute(p.id)}" aria-label="${escapeHtmlAttribute(isProfileManageMode ? `Editar perfil ${p.name}` : `Entrar como ${p.name}`)}" style="position: relative; cursor: pointer;">
-          <div class="profile-avatar ${p.avatar ? 'has-image' : ''}" ${avatarAttrs}>
-            ${initial}
-            ${p.is_kids ? '<span class="profile-badge-kids">KIDS</span>' : ''}
-            ${editBadgeHtml}
-          </div>
-          <div class="profile-name">${escapeHtml(p.name)}</div>
-        </button>
+        <div class="profile-card-wrapper ${p.is_kids ? 'profile-card-kids' : ''}">
+          <button type="button" class="profile-card ${isProfileManageMode ? 'profile-card-manage' : ''}" data-profile-id="${escapeHtmlAttribute(p.id)}" aria-label="${escapeHtmlAttribute(isProfileManageMode ? `Editar perfil ${p.name}` : `Entrar como ${p.name}`)}" style="position: relative; cursor: pointer;">
+            <div class="profile-avatar ${p.avatar ? 'has-image' : ''} ${p.is_kids ? 'is-kids-avatar' : ''}" ${avatarAttrs}>
+              ${initial}
+              ${p.is_kids ? '<span class="profile-badge-kids"><i data-lucide="sparkles"></i> INFANTIL</span>' : ''}
+              ${editBadgeHtml}
+            </div>
+            <div class="profile-name">${escapeHtml(p.name)}</div>
+          </button>
+          ${!isProfileManageMode ? `
+            <button type="button" class="profile-inline-edit-btn" data-edit-profile-id="${escapeHtmlAttribute(p.id)}" aria-label="${escapeHtmlAttribute(`Editar perfil ${p.name}`)}" title="${escapeHtmlAttribute(`Editar perfil ${p.name}`)}">
+              <i data-lucide="pencil"></i>
+            </button>
+          ` : ''}
+        </div>
       `;
     }).join('');
 
     const addCardHtml = isProfileManageMode ? `
-      <button type="button" class="profile-card profile-card-add" id="card-add-profile" style="cursor: pointer;">
-        <div class="profile-avatar">
-          <i data-lucide="plus" style="width: 32px; height: 32px;"></i>
-        </div>
-        <div class="profile-name">Agregar perfil</div>
-      </button>
+      <div class="profile-card-wrapper">
+        <button type="button" class="profile-card profile-card-add" id="card-add-profile" style="cursor: pointer;" aria-label="Agregar perfil">
+          <div class="profile-avatar">
+            <i data-lucide="plus" style="width: 36px; height: 36px;"></i>
+          </div>
+          <div class="profile-name">Agregar perfil</div>
+        </button>
+      </div>
     ` : '';
 
     grid.innerHTML = cardsHtml + addCardHtml;
@@ -4296,6 +5782,18 @@ export async function loadProfilesView() {
       };
     });
 
+    grid.querySelectorAll('.profile-inline-edit-btn[data-edit-profile-id]').forEach(btn => {
+      const pid = btn.getAttribute('data-edit-profile-id');
+      const profile = profiles.find(p => String(p.id) === String(pid));
+      if (!profile) return;
+
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openProfileEditModal('edit', profile);
+      };
+    });
+
     const addCard = document.getElementById('card-add-profile');
     if (addCard) {
       addCard.onclick = () => {
@@ -4320,6 +5818,7 @@ if (typeof window !== 'undefined') {
   window.setupCatalogueActions = setupCatalogueActions;
   window.renderBillboardHero = renderBillboardHero;
   window.renderContinueWatching = renderContinueWatching;
+  window.refreshContinueWatching = refreshContinueWatching;
   window.createShowCardHTML = createShowCardHTML;
   window.renderEpisodeList = renderEpisodeList;
   window.showEpisodeDetails = showEpisodeDetails;
@@ -4335,6 +5834,7 @@ if (typeof window !== 'undefined') {
   window.openProfileEditModal = openProfileEditModal;
   window.openPinModal = openPinModal;
   window.loadNotifications = loadNotifications;
+  window.extractWatchPartyCode = extractWatchPartyCode;
   window.joinWatchPartyByCode = joinWatchPartyByCode;
   window.setupWatchPartyModal = setupWatchPartyModal;
   window.openWatchPartyModal = openWatchPartyModal;
@@ -4366,6 +5866,7 @@ if (typeof window !== 'undefined') {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  ThemeManager.init();
   console.log('[KuraStream] v2.0 Platform initialized successfully.');
   setupCatalogueActions();
   initDialogs();
@@ -4406,6 +5907,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnMarkNotificationsRead) {
     btnMarkNotificationsRead.onclick = async (e) => {
       e.stopPropagation();
+      if (btnMarkNotificationsRead.disabled) return;
       try {
         const { activeUser, profileName } = getUserAndProfile();
         const token = (typeof AuthManager !== 'undefined' && typeof AuthManager.getToken === 'function') ? AuthManager.getToken() : null;
@@ -4425,35 +5927,47 @@ document.addEventListener('DOMContentLoaded', () => {
           const list = document.getElementById('notifications-list');
           if (list) {
             list.querySelectorAll('.notification-item').forEach(item => {
+              item.classList.remove('notification-item-unread');
               item.classList.add('notification-item-read');
-              item.style.opacity = '0.65';
+              const dot = item.querySelector('.notification-unread-dot');
+              if (dot) dot.remove();
             });
           }
+          btnMarkNotificationsRead.textContent = 'Leídas';
+          btnMarkNotificationsRead.disabled = true;
+          btnMarkNotificationsRead.style.opacity = '0.5';
+          btnMarkNotificationsRead.style.cursor = 'default';
+          showToast('Notificaciones marcadas como leídas', 'success');
+        } else {
+          showToast('No se pudieron marcar las notificaciones', 'error');
         }
       } catch (err) {
         console.error('Error marking notifications seen:', err);
+        showToast('Error de conexión al marcar notificaciones', 'error');
       }
     };
   }
 
-  // PWA install button: only shown once the browser offers installation
+  // PWA install lives in the profile menu (a shortcut does not deserve a primary header button);
+  // the item only appears once the browser offers installation.
   const pwaInstallBtn = document.getElementById('pwa-install-btn');
   if (pwaInstallBtn) {
     let deferredInstallPrompt = null;
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       deferredInstallPrompt = e;
-      pwaInstallBtn.style.display = 'inline-flex';
+      pwaInstallBtn.hidden = false;
     });
-    pwaInstallBtn.onclick = async () => {
+    pwaInstallBtn.onclick = async (e) => {
+      e.preventDefault();
       if (!deferredInstallPrompt) return;
       deferredInstallPrompt.prompt();
       await deferredInstallPrompt.userChoice.catch(() => null);
       deferredInstallPrompt = null;
-      pwaInstallBtn.style.display = 'none';
+      pwaInstallBtn.hidden = true;
     };
     window.addEventListener('appinstalled', () => {
-      pwaInstallBtn.style.display = 'none';
+      pwaInstallBtn.hidden = true;
     });
   }
 

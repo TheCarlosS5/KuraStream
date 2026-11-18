@@ -21,7 +21,7 @@ test('notification metadata stays in text and quoted attributes, with encoded ro
   const ids = `show?part/one"'`;
   const list = { innerHTML: '', querySelectorAll: () => [] };
   const context = vm.createContext({ URL, console, document: { getElementById: key => key === 'notifications-list' ? list : null }, getUserAndProfile: () => ({ activeUser: 'user', profileName: 'profile', hasProfile: true, token: 'test-token' }), fetch: async () => ({ ok: true, json: async () => [{ show_id: ids, episode_id: ids, show_title: attack, episode_number: attack, season_number: attack, message: attack, poster_path: 'javascript:alert(1)' }, { show_id: ids, title: attack, poster_path: attack }] }) });
-  for (const name of ['escapeHtml', 'escapeHtmlAttribute', 'catalogueImageUrl', 'loadNotifications']) evaluate(app, name, context);
+  for (const name of ['escapeHtml', 'escapeHtmlAttribute', 'catalogueImageUrl', 'formatRelativeNotificationTime', 'loadNotifications']) evaluate(app, name, context);
   await context.loadNotifications();
   assert.ok(!list.innerHTML.includes('<img src=x'), 'No injected elements');
   assert.ok(!list.innerHTML.includes('javascript:'), 'No executable poster URL');
@@ -51,8 +51,8 @@ for (const entry of ['code', 'modal']) {
       const nodes = {
         'modal-watch-party': { style: {} },
         'party-join-submit-btn': {},
-        'party-join-code-input': { value: 'ROOM' },
-        'party-join-name-input': { value: 'Viewer' }
+        'party-join-code-input': { value: 'ROOM', addEventListener() {} },
+        'party-join-name-input': { value: 'Viewer', addEventListener() {} }
       };
       const context = vm.createContext({
         navigationGeneration: 0,
@@ -65,7 +65,7 @@ for (const entry of ['code', 'modal']) {
         updateMosaicBgVisibility() {}, updateActiveNavHighlight() {}, resetChameleonTheme() {},
         currentView: '', initPlayer: id => { received = id; }
       });
-      for (const name of ['joinWatchPartyByCode', 'setupWatchPartyModal', 'setupRouter']) evaluate(app, name, context);
+      for (const name of ['extractWatchPartyCode', 'joinWatchPartyByCode', 'setupWatchPartyModal', 'setupRouter']) evaluate(app, name, context);
       if (entry === 'code') {
         await context.joinWatchPartyByCode('ROOM', 'Viewer');
       } else {
@@ -136,7 +136,7 @@ test('new service worker installs exact versioned shell assets and retires old c
     }
   };
   const mainScriptMatch = html.match(/src="(\/js\/main\.js\?[^"]+)"/);
-  checkModule(mainScriptMatch ? mainScriptMatch[1] : '/js/main.js?v=2026.10.05-security');
+  checkModule(mainScriptMatch ? mainScriptMatch[1] : '/js/main.js?v=2026.10.28-noche');
   handlers.activate({ waitUntil: promise => { done = promise; } });
   await done;
   assert.deepEqual(removed, ['kurastream-v2.0']);

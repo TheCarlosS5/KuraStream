@@ -97,21 +97,9 @@ try {
 echo "✓ registerUser duplicate-key race OK\n";
 
 // 6. End to end through the real router (handlers are installed there because TESTING_MODE is not defined)
+require_once __DIR__ . '/helpers/http_server.php';
 function eh_start(array $env): array {
-    $sock = stream_socket_server('tcp://127.0.0.1:0');
-    $port = (int)substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
-    fclose($sock);
-    $env = array_merge(getenv(), ['JWT_SECRET' => JWT_SECRET, 'PHP_CLI_SERVER_WORKERS' => '2'], $env);
-    $proc = proc_open([PHP_BINARY, '-S', "127.0.0.1:$port", __DIR__ . '/../php_backend/router.php'],
-        [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, __DIR__ . '/..', $env);
-    assert(is_resource($proc), 'Could not start the PHP built-in server');
-    $up = false;
-    for ($i = 0; $i < 50 && !$up; $i++) {
-        $up = @fsockopen('127.0.0.1', $port, $en, $es, 0.2) !== false;
-        if (!$up) usleep(100000);
-    }
-    assert($up, 'Built-in server did not start');
-    return [$proc, $port];
+    return kura_start_server(array_merge(['PHP_CLI_SERVER_WORKERS' => '2'], $env));
 }
 function eh_http(int $port, string $method, string $path, ?string $body = null, string $extraHeaders = ''): array {
     $ctx = stream_context_create(['http' => ['method' => $method, 'ignore_errors' => true, 'timeout' => 20,

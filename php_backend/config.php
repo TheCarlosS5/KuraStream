@@ -22,13 +22,19 @@ if (file_exists($envFile) && is_readable($envFile)) {
             list($k, $v) = explode('=', $line, 2);
             $k = trim($k);
             $v = trim($v, " \t\n\r\0\x0B\"'");
-            if (!getenv($k)) {
+            if (!getenv($k) && ($k !== 'KURA_ALLOW_MEDIA_PROCESSING' || getenv($k) === false)) {
                 putenv("{$k}={$v}");
                 $_ENV[$k] = $v;
             }
         }
     }
 }
+
+function kuraMediaProcessingAllowed(): bool {
+    return getenv('KURA_ALLOW_MEDIA_PROCESSING') === '1';
+}
+
+const KURA_MEDIA_PREPARATION_MESSAGE = 'Este archivo debe procesarse y enviarse desde la PC antes de reproducirlo.';
 
 define('DB_HOST', getenv('DB_HOST') ?: '127.0.0.1');
 define('DB_PORT', getenv('DB_PORT') ?: '3306');
@@ -184,7 +190,7 @@ function setCorsHeaders() {
         }
     }
 
-    @header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
+    @header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
     @header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Stream-Capability, X-SSE-Ticket, X-Party-Member-Id, X-Party-Member-Token');
     @header('Vary: Origin');
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {

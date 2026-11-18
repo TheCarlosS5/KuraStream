@@ -18,6 +18,9 @@ data class ResolvedStream(
     val clientSelectsTracks: Boolean = false
 )
 
+/** Real start of a remux: the stream begins at [offsetSeconds] when the server is asked for [requestSeconds]. */
+data class RemuxStart(val offsetSeconds: Float, val requestSeconds: Float)
+
 object StreamResolver {
 
     /**
@@ -66,7 +69,13 @@ object StreamResolver {
         if (!decoders.canDecode(codec, bitDepth)) return false
         val audioCodecs = episode.audioTracks.map { it.codec.lowercase().trim() }
             .ifEmpty { listOf(episode.audioCodec.lowercase().trim()) }
-        return audioCodecs.all { it.isEmpty() || it in RAW_AUDIO_CODECS }
+        return audioCodecs.all { it.isEmpty() || (it in RAW_AUDIO_CODECS && decoders.canDecodeAudio(it)) }
+    }
+
+    /** Codec of the track that will be heard (the selected one, or the file's first). */
+    private fun selectedAudioCodec(episode: Episode, selectedAudioTrackIndex: Int): String {
+        val track = episode.audioTracks.getOrNull(selectedAudioTrackIndex) ?: episode.audioTracks.firstOrNull()
+        return (track?.codec ?: episode.audioCodec).lowercase().trim()
     }
 
     /**
@@ -79,7 +88,8 @@ object StreamResolver {
         selectedAudioTrackIndex: Int = 0,
         needsDownmix: Boolean = false,
         forceH264: Boolean = false,
-        decoders: VideoDecoderSupport = VideoDecoderSupport.None
+        decoders: VideoDecoderSupport = VideoDecoderSupport.None,
+        remuxStart: RemuxStart? = null
     ): ResolvedStream {
         if (canRawDirectPlay(episode, decoders, needsDownmix, forceH264)) {
             // Range requests handle every seek; the container's own tracks are selected by the player
@@ -98,10 +108,18 @@ object StreamResolver {
             )
         }
 
+        // Audio the phone cannot decode (E-AC3 without a Dolby decoder) would play silently: the server converts
+        // it to AAC while copying the video, which is cheap.
+        // An MKV is remuxed anyway (and non-AAC audio converted with it); only a file the server would otherwise
+        // send untouched needs to be told.
+        val serverConvertsAudio = !decoders.canDecodeAudio(selectedAudioCodec(episode, selectedAudioTrackIndex)) &&
+            episode.container.lowercase().trim() in setOf("mp4", "m4v", "webm")
+        val convertAudio = needsDownmix || serverConvertsAudio
+
         val isDirect = canDirectPlay(
             episode = episode,
             selectedAudioTrackIndex = selectedAudioTrackIndex,
-            needsDownmix = needsDownmix,
+            needsDownmix = convertAudio,
             forceH264 = forceH264
         )
 
@@ -124,16 +142,20 @@ object StreamResolver {
             )
         } else {
             // Remux / Transcode: Server FFmpeg starts from the requested position
-            val startOffset = if (requestedResumePositionSeconds > 2f) requestedResumePositionSeconds else 0f
+            val wantedStart = if (requestedResumePositionSeconds > 2f) requestedResumePositionSeconds else 0f
+            // A copy remux begins at the keyframe before the target: the clock (subtitles, progress) must start
+            // there too, or everything runs up to a GOP early.
+            val startOffset = if (wantedStart > 0f && remuxStart != null) remuxStart.offsetSeconds else wantedStart
+            val startRequest = if (wantedStart > 0f && remuxStart != null) remuxStart.requestSeconds else wantedStart
             val audioParam = resolveAudioTrackBackendParam(episode, selectedAudioTrackIndex)
 
             val url = ServerUrlResolver.buildStreamUrl(
                 baseUrl = baseUrl,
                 episodeId = episode.id,
-                startSeconds = if (startOffset > 0f) startOffset else null,
+                startSeconds = if (startRequest > 0f) startRequest else null,
                 audioTrack = audioParam,
                 forceH264 = forceH264,
-                downmixStereo = needsDownmix
+                downmixStereo = convertAudio
             )
             ResolvedStream(
                 streamUrl = url,
@@ -163,6 +185,11 @@ object StreamResolver {
     fun findBestAudioTrack(tracks: List<AudioTrack>, preferredLanguage: String): Int {
         if (tracks.isEmpty()) return 0
         val targetNorm = normalizeLanguageCode(preferredLanguage)
+
+        if (targetNorm.isNotBlank() && targetNorm != "und") {
+            val exact = tracks.indexOfFirst { trackLanguage(it.language, it.title) == targetNorm }
+            if (exact >= 0) return exact
+        }
 
         val match = tracks.indexOfFirst {
             sameLanguageFamily(trackLanguage(it.language, it.title), targetNorm) ||
@@ -234,15 +261,38 @@ object StreamResolver {
         if (tracks.isEmpty() || pref.isEmpty() || pref == "off") return -1
         val target = if (pref == "default") "spa" else normalizeLanguageCode(pref)
         val text = tracks.withIndex().filter { !it.value.isBitmap }
-        val inTarget = text.filter { sameLanguageFamily(trackLanguage(it.value.language, it.value.title), target) }
-        val match = if (sameLanguageFamily(audioLanguage, target)) {
-            inTarget.firstOrNull { isForcedSubtitle(it.value) }
+        val isDubbed = sameLanguageFamily(audioLanguage, target)
+
+        // First look for exact normalized language match
+        val exactTracks = if (target.isNotBlank() && target != "und") {
+            text.filter { trackLanguage(it.value.language, it.value.title) == target }
         } else {
-            inTarget.firstOrNull { !isForcedSubtitle(it.value) }
-                ?: inTarget.firstOrNull()
-                ?: text.firstOrNull { it.value.isDefault && !isForcedSubtitle(it.value) }
+            emptyList()
         }
-        return match?.index ?: -1
+
+        val exactMatch = if (isDubbed) {
+            exactTracks.firstOrNull { isForcedSubtitle(it.value) }
+        } else {
+            exactTracks.firstOrNull { !isForcedSubtitle(it.value) } ?: exactTracks.firstOrNull()
+        }
+        if (exactMatch != null) return exactMatch.index
+
+        // Fallback to language family (e.g. spa / es-419)
+        val familyTracks = text.filter { sameLanguageFamily(trackLanguage(it.value.language, it.value.title), target) }
+        val familyMatch = if (isDubbed) {
+            familyTracks.firstOrNull { isForcedSubtitle(it.value) }
+        } else {
+            familyTracks.firstOrNull { !isForcedSubtitle(it.value) } ?: familyTracks.firstOrNull()
+        }
+        if (familyMatch != null) return familyMatch.index
+
+        // Foreign audio fallback to default track
+        if (!isDubbed) {
+            val defaultTrack = text.firstOrNull { it.value.isDefault && !isForcedSubtitle(it.value) }
+            if (defaultTrack != null) return defaultTrack.index
+        }
+
+        return -1
     }
 
     /**
@@ -252,7 +302,7 @@ object StreamResolver {
         val clean = raw.lowercase().trim().replace("_", "-")
         return when {
             clean.startsWith("ja") || clean == "jpn" || clean == "jap" -> "jpn"
-            clean.startsWith("es-419") || clean == "lat" || clean.contains("latino") -> "es-419"
+            clean.startsWith("es-419") || clean.startsWith("spa-419") || clean == "lat" || clean.contains("latino") -> "es-419"
             clean.startsWith("es") || clean == "spa" || clean.contains("castellano") -> "spa"
             clean.startsWith("en") || clean == "eng" -> "eng"
             clean.startsWith("fr") || clean == "fra" || clean == "fre" -> "fra"

@@ -6,7 +6,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -169,9 +168,9 @@ private fun FlowRowSwatches(selected: String, onSelect: (String) -> Unit) {
                 Box(
                     modifier = Modifier
                         .size(40.dp)
-                        .clip(CircleShape)
+                        .clip(KuraShapes.Control)
                         .background(parseColor(hex))
-                        .border(if (isSelected) 3.dp else 1.dp, if (isSelected) KuraColors.TextMain else KuraColors.BorderStrong, CircleShape)
+                        .border(if (isSelected) 3.dp else 1.dp, if (isSelected) KuraColors.TextMain else KuraColors.BorderStrong, KuraShapes.Control)
                         .clickable { onSelect(hex) }
                         .semantics {
                             contentDescription = "Color $hex"

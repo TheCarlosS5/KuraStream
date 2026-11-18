@@ -262,6 +262,76 @@ class StreamResolverTest {
         assertTrue(labels.all { it.detail.isEmpty() })
     }
 
+    @Test
+    fun `audio track selection prefers exact normalized match over family and falls back when only one exists`() {
+        val spaFirst = listOf(
+            AudioTrack(index = 0, trackNumber = 0, title = "Castellano", language = "spa"),
+            AudioTrack(index = 1, trackNumber = 1, title = "Latino", language = "es-419")
+        )
+        val latFirst = listOf(
+            AudioTrack(index = 0, trackNumber = 0, title = "Latino", language = "es-419"),
+            AudioTrack(index = 1, trackNumber = 1, title = "Castellano", language = "spa")
+        )
+        val onlySpa = listOf(
+            AudioTrack(index = 0, trackNumber = 0, title = "Castellano", language = "spa")
+        )
+        val onlyLat = listOf(
+            AudioTrack(index = 0, trackNumber = 0, title = "Latino", language = "es-419")
+        )
+
+        // [spa, es-419]
+        assertEquals(1, StreamResolver.findBestAudioTrack(spaFirst, "es-419"))
+        assertEquals(0, StreamResolver.findBestAudioTrack(spaFirst, "spa"))
+
+        // [es-419, spa]
+        assertEquals(0, StreamResolver.findBestAudioTrack(latFirst, "es-419"))
+        assertEquals(1, StreamResolver.findBestAudioTrack(latFirst, "spa"))
+
+        // Only one exists: falls back to language family
+        assertEquals(0, StreamResolver.findBestAudioTrack(onlySpa, "es-419"))
+        assertEquals(0, StreamResolver.findBestAudioTrack(onlyLat, "spa"))
+    }
+
+    @Test
+    fun `subtitle track selection prefers exact normalized match over family and falls back when only one exists`() {
+        val foreignAudio = "jpn"
+        val spaFirst = listOf(
+            SubtitleTrack(index = 0, trackNumber = 0, title = "Castellano", language = "spa"),
+            SubtitleTrack(index = 1, trackNumber = 1, title = "Latino", language = "es-419")
+        )
+        val latFirst = listOf(
+            SubtitleTrack(index = 0, trackNumber = 0, title = "Latino", language = "es-419"),
+            SubtitleTrack(index = 1, trackNumber = 1, title = "Castellano", language = "spa")
+        )
+        val onlySpa = listOf(
+            SubtitleTrack(index = 0, trackNumber = 0, title = "Castellano", language = "spa")
+        )
+        val onlyLat = listOf(
+            SubtitleTrack(index = 0, trackNumber = 0, title = "Latino", language = "es-419")
+        )
+
+        // [spa, es-419]
+        assertEquals(1, StreamResolver.chooseSubtitleTrack(spaFirst, "es-419", foreignAudio))
+        assertEquals(0, StreamResolver.chooseSubtitleTrack(spaFirst, "spa", foreignAudio))
+
+        // [es-419, spa]
+        assertEquals(0, StreamResolver.chooseSubtitleTrack(latFirst, "es-419", foreignAudio))
+        assertEquals(1, StreamResolver.chooseSubtitleTrack(latFirst, "spa", foreignAudio))
+
+        // Only one exists: falls back to language family
+        assertEquals(0, StreamResolver.chooseSubtitleTrack(onlySpa, "es-419", foreignAudio))
+        assertEquals(0, StreamResolver.chooseSubtitleTrack(onlyLat, "spa", foreignAudio))
+    }
+
+    @Test
+    fun `chooseSubtitleTrack ignores bitmap pgs or vobsub tracks`() {
+        val tracks = listOf(
+            SubtitleTrack(index = 0, trackNumber = 0, title = "PGS", language = "spa", isBitmap = true),
+            SubtitleTrack(index = 1, trackNumber = 1, title = "ASS", language = "eng", isBitmap = false)
+        )
+        assertEquals(-1, StreamResolver.chooseSubtitleTrack(tracks, "spa", "jpn"))
+    }
+
     // --- Raw direct play (?direct=1): MKV/HEVC without ffmpeg on the server ---
 
     private fun mkv(codec: String, bitDepth: Int = 8, audioCodec: String = "aac") = Episode(
@@ -286,6 +356,35 @@ class StreamResolverTest {
         assertTrue(resolved.requiresInternalSeek)
         assertEquals(300f, resolved.targetSeekPositionSeconds, 0.001f)
         assertEquals(0f, resolved.streamStartOffsetSeconds, 0.001f)
+    }
+
+    private val noDolby = object : VideoDecoderSupport {
+        override fun canDecode(codec: String, bitDepth: Int) = codec == "h264" && bitDepth <= 8
+        override fun canDecodeAudio(codec: String) = codec != "eac3" && codec != "ac3"
+    }
+
+    @Test
+    fun `mkv with eac3 audio is remuxed by the server when the device has no dolby decoder`() {
+        val resolved = StreamResolver.resolvePlaybackStream("http://h", mkv("h264", audioCodec = "eac3"), 300f, 0, decoders = noDolby)
+        assertFalse(resolved.isDirectPlay)
+        assertFalse(resolved.clientSelectsTracks)
+        assertFalse(resolved.streamUrl.contains("direct=1"))
+        assertFalse(resolved.streamUrl.contains("transcode=1"))
+        assertEquals(300f, resolved.streamStartOffsetSeconds, 0.001f)
+    }
+
+    @Test
+    fun `mkv with aac audio still plays raw on a device without dolby`() {
+        val resolved = StreamResolver.resolvePlaybackStream("http://h", mkv("h264"), 300f, 0, decoders = noDolby)
+        assertTrue(resolved.clientSelectsTracks)
+    }
+
+    @Test
+    fun `mp4 with eac3 audio asks the server to convert the audio when the device cannot decode it`() {
+        val mp4 = mkv("h264", audioCodec = "eac3").copy(container = "mp4")
+        val resolved = StreamResolver.resolvePlaybackStream("http://h", mp4, 0f, 0, decoders = noDolby)
+        assertFalse(resolved.isDirectPlay)
+        assertTrue(resolved.streamUrl.contains("downmix=stereo"))
     }
 
     @Test

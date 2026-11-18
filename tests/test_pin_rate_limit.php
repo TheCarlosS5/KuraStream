@@ -5,6 +5,7 @@ require_once __DIR__ . '/../php_backend/db.php';
 require_once __DIR__ . '/../php_backend/middleware/AuthMiddleware.php';
 require_once __DIR__ . '/../php_backend/middleware/RateLimiter.php';
 require_once __DIR__ . '/../php_backend/controllers/AuthController.php';
+require_once __DIR__ . '/helpers/http_server.php';
 
 echo "Running profile PIN brute-force protection tests...\n";
 
@@ -39,19 +40,7 @@ try {
     echo "✓ PIN must be 4-6 digits OK\n";
 
     // 2. Brute force through POST /api/profiles/select (real router)
-    $sock = stream_socket_server('tcp://127.0.0.1:0');
-    $port = (int)substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
-    fclose($sock);
-    $env = array_merge(getenv(), ['JWT_SECRET' => JWT_SECRET, 'PHP_CLI_SERVER_WORKERS' => '2']);
-    $server = proc_open([PHP_BINARY, '-S', "127.0.0.1:$port", __DIR__ . '/../php_backend/router.php'],
-        [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, __DIR__ . '/..', $env);
-    assert(is_resource($server), 'Could not start the PHP built-in server');
-    $up = false;
-    for ($i = 0; $i < 50 && !$up; $i++) {
-        $up = @fsockopen('127.0.0.1', $port, $en, $es, 0.2) !== false;
-        if (!$up) usleep(100000);
-    }
-    assert($up, 'Built-in server did not start');
+    [$server, $port] = kura_start_server(['PHP_CLI_SERVER_WORKERS' => '2']);
 
     $select = function (string $profileId, string $pin) use ($port, $token): array {
         $ctx = stream_context_create(['http' => ['method' => 'POST', 'ignore_errors' => true, 'timeout' => 15,

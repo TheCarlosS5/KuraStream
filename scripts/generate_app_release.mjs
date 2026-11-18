@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export function parseGradleVersion(source) {
   const name = source.match(/versionName\s*=\s*"([^"]+)"/);
@@ -53,6 +54,6 @@ async function main(argv) {
   console.log(`sha256 ${await sha256(args.apk)}  ${path.basename(args.apk)}`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exit(1); });
 }

@@ -8,6 +8,7 @@ import androidx.core.content.ContextCompat
 import com.kurastream.app.core.network.ServerUrlResolver
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
@@ -22,7 +23,12 @@ import com.kurastream.app.navigation.Screen
 import dagger.hilt.android.AndroidEntryPoint
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.navigation.compose.currentBackStackEntryAsState
+import com.kurastream.app.core.update.AppUpdateViewModel
+import com.kurastream.app.core.update.UpdateDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.firstOrNull
@@ -43,6 +49,8 @@ class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var sessionEvents: SessionEvents
+
+    private val appUpdateViewModel: AppUpdateViewModel by viewModels()
 
     private var currentNavController: NavHostController? = null
 
@@ -103,14 +111,15 @@ class MainActivity : ComponentActivity() {
         splashScreen.setKeepOnScreenCondition { startRoute.value == null }
         lifecycleScope.launch(Dispatchers.IO) {
             startRoute.value = try {
+                if (preferencesDataSource.initializeOfficialServer()) {
+                    tokenStorage.clearAllTokens()
+                }
                 val prefs = preferencesDataSource.preferencesFlow.firstOrNull()
-                val hasServer = !prefs?.activeServerUrl.isNullOrBlank()
                 // A server saved before the phone moved to Android 17 would otherwise fail silently on the first call
                 runOnUiThread { requestLocalNetworkAccessIfNeeded(prefs?.activeServerUrl) }
                 val hasToken = tokenStorage.hasToken()
                 val hasProfile = !prefs?.activeProfileId.isNullOrBlank()
                 when {
-                    !hasServer -> Screen.ServerSetup.route
                     !hasToken -> Screen.Login.route
                     !hasProfile -> Screen.ProfileSelect.route
                     else -> Screen.Home.route
@@ -119,8 +128,12 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (_: Exception) {
                 // Unreadable storage: start from the beginning rather than not at all
-                Screen.ServerSetup.route
+                Screen.Login.route
             }
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) { appUpdateViewModel.observeInForeground() }
         }
 
         setContent {
@@ -134,7 +147,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(navController) {
                     sessionEvents.unauthorized.collect {
                         val route = navController.currentDestination?.route
-                        if (route != Screen.Login.route && route != Screen.ServerSetup.route) {
+                        if (route != Screen.Login.route) {
                             navController.navigate(Screen.Login.route) {
                                 popUpTo(0) { inclusive = true }
                                 launchSingleTop = true
@@ -146,6 +159,16 @@ class MainActivity : ComponentActivity() {
                     navController = navController,
                     startDestination = resolvedStart
                 )
+                val screen by navController.currentBackStackEntryAsState()
+                val update by appUpdateViewModel.updateState.collectAsState()
+                if (screen?.destination?.route != Screen.Player.route) {
+                    UpdateDialog(
+                        state = update,
+                        onUpdate = appUpdateViewModel::startUpdateDownload,
+                        onDismiss = appUpdateViewModel::dismissUpdate,
+                        installIntent = appUpdateViewModel::installIntent
+                    )
+                }
             }
         }
     }

@@ -3,7 +3,12 @@ package com.kurastream.app.core.update
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import com.kurastream.app.core.network.KuraApiService
+import com.kurastream.app.core.network.KuraServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.kurastream.app.core.network.ServerUrlResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -45,17 +50,19 @@ class AppUpdateRepository(
     suspend fun checkForUpdate(): AppUpdate? {
         val info = try {
             apiService.getAppInfo()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             return null
         }
         return info.toUpdate(currentVersionCode)
     }
 
-    fun download(update: AppUpdate, baseUrl: String): Flow<UpdateDownload> = flow {
+    fun download(update: AppUpdate): Flow<UpdateDownload> = flow {
         val dir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }   // never keep an older download around
         val target = File(dir, "KuraStream-${update.versionCode}.apk")
-        val url = ServerUrlResolver.buildMediaUrl(baseUrl, update.downloadUrl)
+        val url = ServerUrlResolver.buildMediaUrl(KuraServer.URL, update.downloadUrl)
         try {
             downloadClient.newCall(Request.Builder().url(url).build()).execute().use { response ->
                 if (!response.isSuccessful) {
@@ -74,6 +81,7 @@ class AppUpdateRepository(
                     target.outputStream().use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val n = input.read(buffer)
                             if (n < 0) break
                             output.write(buffer, 0, n)
@@ -94,7 +102,19 @@ class AppUpdateRepository(
                     return@flow
                 }
             }
+            @Suppress("DEPRECATION")
+            val archive = context.packageManager.getPackageArchiveInfo(target.absolutePath, 0)
+            if (archive == null || archive.packageName != context.packageName ||
+                PackageInfoCompat.getLongVersionCode(archive) != update.versionCode.toLong()
+            ) {
+                target.delete()
+                emit(UpdateDownload.Failed("El APK no corresponde a la versión anunciada de KuraStream."))
+                return@flow
+            }
             emit(UpdateDownload.Ready(target))
+        } catch (e: CancellationException) {
+            target.delete()
+            throw e
         } catch (e: Exception) {
             target.delete()
             emit(UpdateDownload.Failed("No se pudo descargar la actualización: ${e.message ?: "error de red"}"))

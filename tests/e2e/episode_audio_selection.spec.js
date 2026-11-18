@@ -27,11 +27,14 @@ test.describe('Episode Detail Modal - Audio Selection & Language Normalization',
       synopsis: 'Un joven solitario y desempleado de 34 años es atropellado por un camión...',
       thumbnail_path: '/assets/branding/KuraStreamLogoBlack.png',
       duration: 1440,
+      container: 'mp4',
+      video_codec: 'h264',
       stream_url: '/api/stream/mushoku-tensei_S1_E1',
       // Real-world release tags from rip groups
       audio_tracks: [
         { track_number: 0, index: 0, language: 'spa', title: 'GATON [SPA]', codec: 'aac', channels: 2 },
-        { track_number: 1, index: 1, language: 'jpn', title: 'GATON [JPN]', codec: 'aac', channels: 2 }
+        { track_number: 1, index: 1, language: 'jpn', title: 'GATON [JPN]', codec: 'aac', channels: 2,
+          prepared_profile: 'h264-aac-stereo-v1', prepared_path: 'Prepared/fixture/japanese.mp4' }
       ],
       subtitle_tracks: [
         { track_number: 0, index: 0, language: 'spa', title: 'GATON [SPA]' },
@@ -125,7 +128,7 @@ test.describe('Episode Detail Modal - Audio Selection & Language Normalization',
     await expect(modal).toBeVisible();
 
     // 4. Verify Episode Header & Synopsis
-    await expect(page.locator('#ep-detail-number')).toHaveText('Temporada 1 • Capítulo 1');
+    await expect(page.locator('#ep-detail-number')).toHaveText('Temporada 1 • Episodio 1');
     await expect(page.locator('#ep-detail-title')).toHaveText('Reencarnación sin empleo');
 
     // 5. Verify Audio Selection: Clean language names are displayed, NOT raw "GATON"
@@ -163,6 +166,8 @@ test.describe('Episode Detail Modal - Audio Selection & Language Normalization',
     // 9. Verify navigation to Player
     await expect(page).toHaveURL(/#\/player\/mushoku-tensei_S1_E1/);
     await expect(page.locator('#player-view')).toBeVisible();
+
+    await expect(page.locator('#video-element')).toHaveAttribute('src', /[?&]audio=1(?:&|$)/);
 
     // 10. Verify that Japanese audio (track index 1) was resolved
     const activeAudioPillInPlayer = page.locator('#audio-menu-list button.active');

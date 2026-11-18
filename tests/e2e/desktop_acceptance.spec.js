@@ -79,15 +79,23 @@ test.describe('KuraStream Desktop Multimedia Acceptance Suite (Requirement 45)',
     };
     mockShow.episodes = [mockEpisode];
 
+    const admin = { username: 'admin', role: 'admin' };
+    const profile = { id: 'desktop-qa', name: 'Principal', is_kids: false };
+    const payload = { ...admin, profile_id: profile.id, profile_name: profile.name, exp: Math.floor(Date.now() / 1000) + 3600 };
+    const token = `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.fixture`;
+
     // Mock Backend Endpoints
+    await page.route('**/api/profiles', route => route.fulfill({ json: { success: true, profiles: [profile] } }));
+    await page.route('**/api/profiles/select', route => route.fulfill({ json: { success: true, token, profile } }));
+    await page.route('**/api/favorites**', route => route.fulfill({ json: [] }));
     await page.route('**/api/login', async route => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
           success: true,
-          token: 'mock_admin_token_desktop_qa',
-          user: { username: 'admin', role: 'admin' },
+          token,
+          user: admin,
           role: 'admin'
         })
       });
@@ -310,11 +318,11 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,KURASTREAM SUBTITLE TEST`
       await page.fill('#login-password-input', 'adminpassword');
       await page.click('#login-modal-submit');
     }
-    await page.evaluate(() => {
-      localStorage.setItem('kura_role', 'admin');
-      localStorage.setItem('kura_user', JSON.stringify({ username: 'admin', role: 'admin' }));
-      localStorage.setItem('kurastream_token', 'mock_admin_token_desktop_qa');
-    });
+    await page.evaluate(({ admin, token, profile }) => {
+      localStorage.setItem('kurastream_user', JSON.stringify(admin));
+      localStorage.setItem('kurastream_jwt', token);
+      localStorage.setItem('kurastream_active_profile', JSON.stringify(profile));
+    }, { admin, token, profile });
     await page.goto('/#/admin');
     await page.waitForLoadState('domcontentloaded');
     await expect(page.locator('#admin-view')).toBeVisible();
@@ -358,9 +366,11 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,KURASTREAM SUBTITLE TEST`
     // -------------------------------------------------------------------------
     await page.goto('/#/');
     await page.waitForLoadState('domcontentloaded');
-    const showCard = page.locator(`.show-card[data-catalogue-route*="${testShowId}"]`).first();
-    await expect(showCard).toBeVisible();
-    const posterImg = showCard.locator('img');
+    const posterImg = page.locator(
+      `.show-card[data-catalogue-route*="${testShowId}"]:visible img, ` +
+      `.billboard-hero.is-active:has([data-catalogue-route*="${testShowId}"]) .billboard-hero-background`
+    ).first();
+    await expect(posterImg).toBeVisible();
     await expect(posterImg).toHaveAttribute('src', /.+/);
 
     // -------------------------------------------------------------------------

@@ -56,7 +56,7 @@ fun ProfilePinDialog(
                 )
                 Spacer(modifier = Modifier.height(KuraDimens.Space2))
                 Text(
-                    text = "Ingresa el PIN de 4 dígitos para acceder al perfil de ${profile.name}",
+                    text = "Ingresa el PIN de 4 a 6 dígitos para acceder al perfil de ${profile.name}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = KuraColors.TextSecondary,
                     textAlign = TextAlign.Center

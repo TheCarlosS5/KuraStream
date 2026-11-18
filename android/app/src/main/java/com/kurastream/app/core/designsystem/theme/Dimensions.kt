@@ -15,8 +15,9 @@ object KuraDimens {
     val Space16 = 64.dp
 
     val MinTouchTarget = 48.dp
-    val PosterWidth = 140.dp
-    val PosterHeight = 210.dp
+    // ~3 posters per row on a phone, like other streaming apps (140 dp only fitted 2.5)
+    val PosterWidth = 112.dp
+    val PosterHeight = 168.dp
     val CardAspectRatio = 2f / 3f
     val BackdropAspectRatio = 16f / 9f
 }

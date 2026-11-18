@@ -16,6 +16,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kurastream.app.R
 import com.kurastream.app.core.designsystem.component.*
 import com.kurastream.app.core.designsystem.theme.*
@@ -24,7 +25,6 @@ import com.kurastream.app.core.designsystem.theme.*
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     onNavigateToProfileSelect: () -> Unit,
-    onNavigateToServerSetup: () -> Unit,
     onLogoutSuccess: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -246,42 +246,6 @@ fun SettingsScreen(
                 }
             }
 
-            // Server Card
-            item {
-                SectionTitle("Servidor Conectado")
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = KuraShapes.Card,
-                    colors = CardDefaults.cardColors(containerColor = KuraColors.Surface),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, KuraColors.Border)
-                ) {
-                    Column(modifier = Modifier.padding(KuraDimens.Space4)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = prefs.activeServerUrl ?: "No configurado",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = KuraColors.TextMain
-                                )
-                                Text(
-                                    text = if (prefs.activeServerUrl?.startsWith("https://") == true) "Conexión Cifrada (HTTPS)" else "Conexión Local / No cifrada (HTTP)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (prefs.activeServerUrl?.startsWith("https://") == true) KuraColors.Success else KuraColors.Warning
-                                )
-                            }
-                            KuraOutlinedButton(
-                                onClick = onNavigateToServerSetup,
-                                text = "Cambiar"
-                            )
-                        }
-                    }
-                }
-            }
-
             // Player Preferences
             item {
                 SectionTitle("Ajustes del Reproductor")
@@ -484,6 +448,11 @@ fun SettingsScreen(
                         .padding(vertical = KuraDimens.Space4),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    KuraBrandLogo(
+                        badgeSize = 32.dp,
+                        textSize = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(KuraDimens.Space3))
                     Text(
                         text = "KuraStream para Android v${com.kurastream.app.BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.labelSmall,

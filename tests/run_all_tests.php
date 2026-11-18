@@ -3,10 +3,43 @@
  * Unified Test Runner for KuraStream PHP/MySQL Backend
  */
 
+// The suite uses synthetic media for the legacy pipeline. Receiver tests explicitly disable it.
+putenv('KURA_ALLOW_MEDIA_PROCESSING=1');
+
+if (($argv[1] ?? '') === '--probe-db') {
+    try {
+        require_once __DIR__ . '/../php_backend/config.php';
+        $dsn = "mysql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME;
+        $pdo = new PDO($dsn, DB_USER, DB_PASS, [
+            PDO::ATTR_TIMEOUT => 1,
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION
+        ]);
+        // The suites create and delete users, profiles, shows and watch-party rooms. Running them against the
+        // database the application serves would mix test data into (and could destroy) real data.
+        if (!str_ends_with(DB_NAME, '_test') && getenv('KURA_ALLOW_NON_TEST_DB') !== '1') {
+            fwrite(STDERR, "\nRefusing to run: the test suites write to the database \"" . DB_NAME . "\", which does not end in \"_test\".\n"
+                . "Point them at a throwaway database instead, for example:\n"
+                . "  mysql -e 'CREATE DATABASE kurastream_test' && DB_NAME=kurastream_test php tests/run_all_tests.php\n"
+                . "(Set KURA_ALLOW_NON_TEST_DB=1 only if you really want to use this database.)\n");
+            exit(2);
+        }
+        require_once __DIR__ . '/../php_backend/db.php';
+        require_once __DIR__ . '/../php_backend/services/MigrationManager.php';
+        Database::initializeSchema($pdo);
+        MigrationManager::runPending();
+        exit(0);
+    } catch (Throwable $e) {
+        fwrite(STDERR, $e->getMessage() . "\n");
+        exit(1);
+    }
+}
+
 // Registered test suites list
 $tests = [
     'test_admin_auth_contract.php',
     'test_app_download.php',
+    'test_browser_font_cache.php',
+    'test_browser_subtitle_cache.php',
     'test_continue_watching.php',
     'test_season_sync.php',
     'test_audio_intro.php',
@@ -22,12 +55,15 @@ $tests = [
     'test_no_torrent_artifacts.php',
     'test_secret_scanning.php',
     'test_history_isolation.php',
+    'test_job_queue_concurrency.php',
     'test_legacy_isolation.php',
     'test_library_scan_and_player_routes.php',
     'test_new_features_db.php',
     'test_party_security.php',
     'test_profile_pin_security.php',
+    'test_profile_request_validation.php',
     'test_progress_integrity.php',
+    'test_patch_progress_isolation.php',
     'test_rate_limiter.php',
     'test_security_and_api_fixes.php',
     'test_ui_assets.php',
@@ -37,7 +73,27 @@ $tests = [
     'test_party_kids_restriction.php',
     'test_party_profile_switch_security.php',
     'test_subtitle_offset.php',
+    'test_subtitle_selection_http.php',
+    'test_subtitle_sidecar_cache.php',
+    'test_subtitle_embedded_cache.php',
     'test_backend_hardening_round2.php',
+    'test_http_server_env.php',
+    'test_comments_parental_controls.php',
+    'test_media_parental_controls.php',
+    'test_subtitle_translator.php',
+    'test_subtitle_translation_http.php',
+    'test_font_lifecycle.php',
+    'test_library_sidecar_reconciliation.php',
+    'test_intro_state_import.php',
+    'test_audio_intros_local_cli.php',
+    'test_pc_intro_roundtrip.php',
+    'test_prepared_media_import.php',
+    'test_media_station.php',
+    'test_station_delivery.php',
+    'test_station_queue.php',
+    'test_prepared_media_playback.php',
+    'test_production_smoke_contract.php',
+    'test_prepared_font_recovery.php',
 ];
 
 $testFiles = !empty($tests)
@@ -71,32 +127,20 @@ if (!empty($missingExts) && is_dir($phpExtDir)) {
     }
 }
 
-$mysqlAvailable = false;
-try {
-    require_once __DIR__ . '/../php_backend/config.php';
-    $dsn = "mysql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME;
-    $pdo = new PDO($dsn, DB_USER, DB_PASS, [
-        PDO::ATTR_TIMEOUT => 1,
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION
-    ]);
-    // The suites create and delete users, profiles, shows and watch-party rooms. Running them against the
-    // database the application serves would mix test data into (and could destroy) real data.
-    if (!str_ends_with(DB_NAME, '_test') && getenv('KURA_ALLOW_NON_TEST_DB') !== '1') {
-        fwrite(STDERR, "\nRefusing to run: the test suites write to the database \"" . DB_NAME . "\", which does not end in \"_test\".\n"
-            . "Point them at a throwaway database instead, for example:\n"
-            . "  mysql -e 'CREATE DATABASE kurastream_test' && DB_NAME=kurastream_test php tests/run_all_tests.php\n"
-            . "(Set KURA_ALLOW_NON_TEST_DB=1 only if you really want to use this database.)\n");
-        exit(2);
-    }
-    $mysqlAvailable = true;
+// The runner itself may lack pdo_mysql (it is only loaded for the child processes through -d), so the
+// database probe runs in a child with the same extension flags as the suites.
+$probe = [];
+$probeCode = 1;
+exec(escapeshellarg($phpBin) . $phpExtensionArgs . ' ' . escapeshellarg(__FILE__) . ' --probe-db 2>&1', $probe, $probeCode);
+$mysqlAvailable = $probeCode === 0;
+if ($probeCode === 2) {
+    fwrite(STDERR, implode("\n", $probe) . "\n");
+    exit(2);
+}
+if ($mysqlAvailable) {
     echo "MySQL Database: ONLINE (All integration tests enabled)\n";
-    require_once __DIR__ . '/../php_backend/db.php';
-    require_once __DIR__ . '/../php_backend/services/MigrationManager.php';
-    Database::initializeSchema($pdo);
-    MigrationManager::runPending();
     echo "Schema & Migrations: APPLIED ✓\n\n";
-} catch (Throwable $e) {
-    $mysqlAvailable = false;
+} else {
     echo "MySQL Database: OFFLINE (DB-dependent integration tests will be skipped)\n\n";
 }
 

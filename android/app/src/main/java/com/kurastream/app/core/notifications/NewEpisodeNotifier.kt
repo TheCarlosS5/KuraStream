@@ -53,7 +53,7 @@ class NewEpisodeNotifier(private val context: Context) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_kurastream_logo)
+                .setSmallIcon(R.drawable.ic_stat_ks)
                 .setContentTitle(item.title.ifBlank { "KuraStream" })
                 .setContentText(item.message)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(item.message))

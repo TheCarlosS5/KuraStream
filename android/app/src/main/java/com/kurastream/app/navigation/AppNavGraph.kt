@@ -42,8 +42,6 @@ import com.kurastream.app.feature.player.PlayerScreen
 import com.kurastream.app.feature.player.PlayerViewModel
 import com.kurastream.app.feature.profiles.ProfileSelectScreen
 import com.kurastream.app.feature.profiles.ProfileViewModel
-import com.kurastream.app.feature.server.ServerSetupScreen
-import com.kurastream.app.feature.server.ServerSetupViewModel
 import com.kurastream.app.feature.settings.SettingsScreen
 import com.kurastream.app.feature.settings.SettingsViewModel
 
@@ -184,31 +182,7 @@ private fun NavContent(
         popEnterTransition = { fadeIn(animationSpec = tween(220)) },
         popExitTransition = { fadeOut(animationSpec = tween(160)) }
     ) {
-        // Setup & Auth with Deep Link support (kurastream://server?url=...)
-        composable(
-            route = "server_setup?url={serverUrl}",
-            arguments = listOf(
-                navArgument("serverUrl") {
-                    type = NavType.StringType
-                    nullable = true
-                    defaultValue = null
-                }
-            ),
-            deepLinks = listOf(
-                navDeepLink { uriPattern = "kurastream://server?url={serverUrl}" }
-            )
-        ) {
-            val vm: ServerSetupViewModel = hiltViewModel()
-            ServerSetupScreen(
-                viewModel = vm,
-                onServerConnected = {
-                    navController.navigate(Screen.Login.route) {
-                        popUpTo(Screen.ServerSetup.route) { inclusive = true }
-                    }
-                }
-            )
-        }
-
+        // Authentication connects directly to the official KuraStream service.
         composable(Screen.Login.route) {
             val vm: AuthViewModel = hiltViewModel()
             LoginScreen(
@@ -312,9 +286,6 @@ private fun NavContent(
                 viewModel = vm,
                 onNavigateToProfileSelect = {
                     navController.navigate(Screen.ProfileSelect.route)
-                },
-                onNavigateToServerSetup = {
-                    navController.navigate(Screen.ServerSetup.route)
                 },
                 onLogoutSuccess = {
                     navController.navigate(Screen.Login.route) {

@@ -39,6 +39,7 @@ class KuraWorker {
                 return $result;
             },
             'subtitles_prepare' => function (array $job): array {
+                if (!kuraMediaProcessingAllowed()) return ['skipped' => true, 'reason' => 'Prepared on the processing station.'];
                 require_once __DIR__ . '/services/SubtitleCache.php';
                 $db = Database::getConnection();
                 $rows = $db->query(
@@ -147,7 +148,7 @@ class KuraWorker {
             if (BackupService::isAvailable() && $now - JobQueue::lastCreatedAt('backup') >= 86400) {
                 JobQueue::enqueue('backup', [], 'scheduler');
             }
-            if ($now - JobQueue::lastCreatedAt('subtitles_prepare') >= 86400) {
+            if (kuraMediaProcessingAllowed() && $now - JobQueue::lastCreatedAt('subtitles_prepare') >= 86400) {
                 JobQueue::enqueue('subtitles_prepare', [], 'scheduler');
             }
             if ($now - JobQueue::lastCreatedAt('season_sync_stale') >= 21600) {

@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -22,15 +24,15 @@ android {
         applicationId = "com.kurastream.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "2.5.1"
+        versionCode = 15
+        versionName = "2.9.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
 
-        buildConfigField("String", "DEFAULT_SERVER_URL", "\"\"")
+        buildConfigField("String", "DEFAULT_SERVER_URL", "\"https://kurastream.online\"")
     }
 
     signingConfigs {
@@ -59,6 +61,26 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             isDebuggable = true
+            // Local development only; release always uses the production URL above.
+            providers.gradleProperty("KURA_DEV_SERVER_URL").orNull?.let { raw ->
+                val localUrl = raw.trim().trimEnd('/')
+                val uri = URI(localUrl)
+                val host = uri.host.orEmpty().lowercase()
+                val hostParts = host.split('.')
+                val octets = hostParts.mapNotNull { it.toIntOrNull() }
+                val privateIp = hostParts.size == 4 && octets.size == 4 && octets.all { it in 0..255 } &&
+                    (octets[0] == 10 || octets[0] == 127 ||
+                        (octets[0] == 192 && octets[1] == 168) ||
+                        (octets[0] == 172 && octets[1] in 16..31))
+                val privateHost = host == "localhost" || host == "127.0.0.1" ||
+                    host == "[::1]" || host.endsWith(".localhost") || host.endsWith(".local") ||
+                    privateIp
+                require(uri.scheme in listOf("http", "https") && privateHost &&
+                    uri.userInfo == null && uri.query == null && uri.fragment == null) {
+                    "KURA_DEV_SERVER_URL must be a local HTTP(S) server URL"
+                }
+                buildConfigField("String", "DEFAULT_SERVER_URL", "\"$localUrl\"")
+            }
         }
     }
 
@@ -93,6 +115,11 @@ android {
 }
 
 dependencies {
+    // Guava arrives transitively (Media3, Hilt). Versions before 33.7.2 are affected by GHSA-xxph-c9ww-hj94.
+    constraints {
+        implementation("com.google.guava:guava:33.7.2-android")
+    }
+
     // Core Android & Lifecycle
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

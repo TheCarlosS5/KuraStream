@@ -56,7 +56,9 @@ class WatchPartyViewModel @Inject constructor(
                             val updatedRoom = currentRoom?.copy(
                                 currentTime = event.sync.currentTime,
                                 isPlaying = event.sync.isPlaying,
-                                episodeId = event.sync.episodeId ?: currentRoom.episodeId
+                                episodeId = event.sync.episodeId ?: currentRoom.episodeId,
+                                allowGuestControls = event.sync.allowGuestControls,
+                                lastSyncMember = event.sync.lastSyncMember
                             )
                             val updatedSession = current.activeSession?.copy(room = updatedRoom)
                             current.copy(
@@ -94,7 +96,9 @@ class WatchPartyViewModel @Inject constructor(
                     }
                     is PartyRealtimeEvent.RoomClosed -> {
                         partyPlaybackContext.clear()
-                        // The repository already dropped the session; the screen must stop showing the room too.
+                        // Same cleanup as the player: without it the session (and its ticket) outlived the room.
+                        partyRepository.stopListening()
+                        partyRepository.setActiveSession(null)
                         _uiState.update {
                             it.copy(
                                 activeSession = null,

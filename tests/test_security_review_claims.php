@@ -155,10 +155,19 @@ echo "✓ No request value is concatenated into SQL OK\n";
 // (b) command strings assembled from variables: each one must pass through escapeshellarg/escapeshellcmd, an int
 //     cast or a numeric sprintf format
 $bad = [];
+require_once __DIR__ . '/../php_backend/services/StationDelivery.php';
+$deliveryArgType = (new ReflectionMethod(StationDelivery::class, 'runProcess'))->getParameters()[0]->getType();
+assert($deliveryArgType instanceof ReflectionNamedType && $deliveryArgType->getName() === 'array',
+    'Station delivery must execute an argument vector, never a shell string');
 foreach (array_merge(glob(__DIR__ . '/../php_backend/controllers/*.php'), glob(__DIR__ . '/../php_backend/services/*.php')) as $f) {
     $lines = file($f);
     foreach ($lines as $n => $line) {
         $isShell = preg_match('/(?<![>:\w])(shell_exec|exec|system|passthru|popen|proc_open)\s*\(/', $line) || preg_match('/@(shell_exec|exec|proc_open)\s*\(/', $line);
+        // PHP's array form bypasses the shell; escaping its individual arguments would corrupt them.
+        if (basename($f) === 'StationDelivery.php'
+            && trim($line) === '$proc = @proc_open($argv, $descriptors, $pipes, $cwd, null);') {
+            continue;
+        }
         if ($isShell && preg_match('/\(\s*(?:\$(?!out\b)(?!cmd\b)(?!cmdWithRedirect\b)\w+|[^)]*\.\s*\$)/', $line) && !preg_match('/escapeshell|\(int\)/', $line)) {
             $bad[] = basename($f) . ':' . ($n + 1) . ' ' . trim($line);
         }

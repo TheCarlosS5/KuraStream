@@ -9,6 +9,12 @@ Hay tres formas de ejecutar KuraStream. Para uso real con varias personas a la v
 | Debian/Ubuntu | portátil o mini-PC dedicado | `scripts/debian_setup.sh` |
 | `php -S` | desarrollo (Windows, macOS, Linux) | `npm run dev` |
 
+## Preparación en la PC
+
+Abre **KuraStream - Procesar y enviar.lnk** en la PC para convertir video, preparar pistas de audio y subtítulos y enviar el paquete. El receptor Debian verifica, almacena y publica el paquete. Los clientes reproducen el MP4 preparado por rangos y usan sus pistas y subtítulos ya procesados.
+
+El receptor parte con el procesamiento multimedia deshabilitado. No actives `KURA_ALLOW_MEDIA_PROCESSING=1` en Debian. El acceso directo habilita las herramientas en su proceso local. Si llega un video que necesita conversión, vuelve a prepararlo desde la PC.
+
 ## Qué corre en producción
 
 ```
@@ -16,8 +22,8 @@ Hay tres formas de ejecutar KuraStream. Para uso real con varias personas a la v
                                 ├─ /api/*            ──► pool PHP-FPM "api"     (peticiones cortas, 32 procesos)
                                 ├─ /api/party/stream ──► pool PHP-FPM "stream"  (SSE de Watch Party)
                                 ├─ /api/stream/*     ──► pool PHP-FPM "stream"  (autoriza; nginx envía los bytes)
-                                └─ /api/admin/*      ──► pool PHP-FPM "stream"  (subidas de hasta 4 GB, escaneos)
- kurastream-worker ──► escaneos, respaldos diarios, subtítulos/fuentes, limpieza   (php_backend/worker.php)
+                                └─ /api/admin/*      ──► pool PHP-FPM "stream"  (recepción de paquetes preparados)
+ kurastream-worker ──► respaldos diarios, metadatos y limpieza   (php_backend/worker.php)
 ```
 
 * **Reproducción directa sin ocupar PHP.** PHP solo comprueba la sesión y responde `X-Accel-Redirect`; nginx envía el
@@ -26,9 +32,8 @@ Hay tres formas de ejecutar KuraStream. Para uso real con varias personas a la v
 * **Dirección real de los clientes.** nginx habla con PHP-FPM por FastCGI, así que PHP ve la IP real
   (`REMOTE_ADDR`) y el límite de peticiones funciona por persona. No hace falta `TRUSTED_PROXIES`; solo si pones otro
   proxy HTTP delante de nginx.
-* **Worker.** Mientras corre, los escaneos y sincronizaciones desde el panel de admin se ponen en cola y el panel
-  sigue su progreso. Sin worker (p. ej. `php -S`) se ejecutan dentro de la petición, como antes.
-  `JOBS_MODE=auto|queue|inline` lo fuerza.
+* **Worker.** Las sincronizaciones de metadatos pueden ponerse en cola. En el receptor, los trabajos que
+  requieren preparar archivos se rechazan u omiten. `JOBS_MODE=auto|queue|inline` controla la ejecución de trabajos.
 * **Respaldos.** El worker hace un `mysqldump` comprimido al día (`BACKUP_DIR`, se guardan `BACKUP_KEEP`=7).
   Desde el panel de admin: `GET/POST /api/admin/backups`.
 

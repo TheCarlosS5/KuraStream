@@ -6,7 +6,9 @@ import com.kurastream.app.core.database.ServerProfileEntity
 import com.kurastream.app.core.model.ServerProfile
 import com.kurastream.app.core.network.KuraApiService
 import com.kurastream.app.core.network.ServerUrlResolver
+import com.kurastream.app.core.preferences.ActiveServerSnapshot
 import com.kurastream.app.core.preferences.KuraPreferencesDataSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
@@ -14,7 +16,8 @@ import java.util.UUID
 class ServerRepository(
     private val serverDao: ServerProfileDao,
     private val preferencesDataSource: KuraPreferencesDataSource,
-    private val apiService: KuraApiService
+    private val apiService: KuraApiService,
+    private val activeServerSnapshot: ActiveServerSnapshot? = null
 ) {
     val serversFlow: Flow<List<ServerProfile>> = serverDao.getAllServers().map { entities ->
         entities.map { it.toModel() }
@@ -28,6 +31,8 @@ class ServerRepository(
             } else {
                 Result.failure(Exception("Servidor degradado: ${health.database}"))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: retrofit2.HttpException) {
             // /api/health answers 503 when PHP is up but MySQL is not: say so instead of a generic 503.
             if (e.code() == 503) {
@@ -71,6 +76,8 @@ class ServerRepository(
 
         serverDao.insertServer(profile)
         preferencesDataSource.setActiveServer(profile.id, profile.baseUrl)
+        // The interceptors read a cached copy; the very next request (login) must already go to this server.
+        activeServerSnapshot?.refresh()
 
         return Result.success(profile.toModel())
     }

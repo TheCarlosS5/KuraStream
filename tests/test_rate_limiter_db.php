@@ -3,6 +3,7 @@ define('TESTING_MODE', true);
 require_once __DIR__ . '/../php_backend/config.php';
 require_once __DIR__ . '/../php_backend/db.php';
 require_once __DIR__ . '/../php_backend/middleware/RateLimiter.php';
+require_once __DIR__ . '/helpers/http_server.php';
 
 echo "Running database-backed rate limiter tests...\n";
 
@@ -33,13 +34,17 @@ $script = 'define("TESTING_MODE", true); require ' . var_export(__DIR__ . '/../p
     . '; echo RateLimiter::check(' . var_export($racy, true) . ', ' . $limit . ', 60) ? "1" : "0";';
 $children = [];
 for ($i = 0; $i < $procs; $i++) {
-    $children[] = proc_open([PHP_BINARY, '-r', $script], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, getenv());
+    $children[] = proc_open(kura_php_command(['-r', $script]), [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, getenv());
     $children[$i] = [$children[$i], $pipes];
 }
 $allowed = 0; $total = 0;
 foreach ($children as [$proc, $pipes]) {
     $out = stream_get_contents($pipes[1]);
-    fclose($pipes[1]); fclose($pipes[2]); proc_close($proc);
+    $stderr = stream_get_contents($pipes[2]);
+    fclose($pipes[1]); fclose($pipes[2]);
+    $exitCode = proc_close($proc);
+    assert($exitCode === 0, "Rate-limit worker failed: $stderr");
+    assert($out === '0' || $out === '1', 'Each worker must return exactly one rate-limit decision');
     $total += strlen($out);
     $allowed += (int)$out;
 }

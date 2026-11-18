@@ -23,8 +23,12 @@ function st_rm(string $p): void {
     @rmdir($p);
 }
 function st_render(string $template, array $vars): string {
-    $env = array_merge(getenv(), $vars);
-    $proc = proc_open(['bash', "scripts/render_deploy.sh", $template], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, dirname(__DIR__), $env);
+    $bash = st_find(['bash']) ?? 'bash';
+    $env = array_merge(getenv(), ['MSYS_NO_PATHCONV' => '1'], $vars);
+    $proc = proc_open([$bash, "scripts/render_deploy.sh", $template], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, dirname(__DIR__), $env);
+    if (!is_resource($proc)) {
+        assert(false, "Could not execute bash for $template");
+    }
     $out = stream_get_contents($pipes[1]); $err = stream_get_contents($pipes[2]);
     $code = proc_close($proc);
     assert($code === 0, "render_deploy failed for $template: $err");
@@ -32,8 +36,32 @@ function st_render(string $template, array $vars): string {
 }
 function st_find(array $names): ?string {
     foreach ($names as $n) {
-        $p = trim((string)shell_exec('command -v ' . escapeshellarg($n) . ' 2>/dev/null'));
-        if ($p !== '') return $p;
+        if (PHP_OS_FAMILY === 'Windows') {
+            $p = trim((string)shell_exec('where.exe ' . escapeshellarg($n) . ' 2>NUL'));
+            if ($p !== '') {
+                $lines = preg_split('/\r?\n/', $p);
+                foreach ($lines as $line) {
+                    $line = trim($line);
+                    if ($line !== '' && is_file($line)) return $line;
+                }
+            }
+            if ($n === 'bash') {
+                $candidates = [
+                    'C:\\Program Files\\Git\\bin\\bash.exe',
+                    'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+                    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+                    (getenv('ProgramFiles') ?: 'C:\\Program Files') . '\\Git\\bin\\bash.exe',
+                    (getenv('ProgramFiles(x86)') ?: 'C:\\Program Files (x86)') . '\\Git\\bin\\bash.exe',
+                    (getenv('LocalAppData') ?: '') . '\\Programs\\Git\\bin\\bash.exe',
+                ];
+                foreach ($candidates as $c) {
+                    if (is_file($c)) return $c;
+                }
+            }
+        } else {
+            $p = trim((string)shell_exec('command -v ' . escapeshellarg($n) . ' 2>/dev/null'));
+            if ($p !== '') return $p;
+        }
     }
     return null;
 }
@@ -62,6 +90,14 @@ try {
     // X-Accel-Redirect URIs: library-relative, percent-encoded per segment, never outside the library
     assert(PlayerController::accelUri('/srv/lib/Anime/Show Name/Ep 01 #1.mkv', '/srv/lib') === '/_media/Anime/Show%20Name/Ep%2001%20%231.mkv', 'accel URI is encoded per segment');
     assert(PlayerController::accelUri('/srv/library2/x.mkv', '/srv/lib') === null && PlayerController::accelUri('/etc/passwd', '/srv/lib') === null, 'files outside the library are never redirected');
+    assert(PlayerController::accelUri('/srv/lib/../outside.mkv', '/srv/lib') === null, 'parent traversal is refused');
+    assert(PlayerController::accelUri('/srv/lib/Anime/../../outside.mkv', '/srv/lib') === null, 'nested traversal is refused');
+    assert(PlayerController::accelUri('/srv/lib/./Anime/ep1.mkv', '/srv/lib') === null, 'current directory segment is refused');
+    assert(PlayerController::accelUri('/srv/lib2/x.mkv', '/srv/lib') === null, 'sibling prefix directory is refused');
+    assert(PlayerController::accelUri('C:\\srv\\lib\\Anime\\Show Name\\Ep 01 #1.mkv', 'C:\\srv\\lib') === '/_media/Anime/Show%20Name/Ep%2001%20%231.mkv', 'Windows paths are converted and encoded');
+    assert(PlayerController::accelUri('C:\\srv\\lib_sibling\\x.mkv', 'C:\\srv\\lib') === null, 'Windows sibling directory is refused');
+    assert(PlayerController::accelUri('C:/srv/lib\\Anime/Ep 01.mkv', 'C:\\srv\\lib/') === '/_media/Anime/Ep%2001.mkv', 'mixed slashes are handled');
+    assert(PlayerController::accelUri('/srv/lib', '/srv/lib') === null && PlayerController::accelUri('/srv/lib/', '/srv/lib') === null, 'library root itself is not a media file');
     $_SERVER['SERVER_SOFTWARE'] = 'nginx/1.24.0'; putenv('X_ACCEL');
     assert(PlayerController::useAccelRedirect() === true, 'nginx is detected');
     $_SERVER['SERVER_SOFTWARE'] = 'PHP 8.4.0 Development Server';
@@ -71,16 +107,21 @@ try {
     putenv('X_ACCEL'); unset($_SERVER['SERVER_SOFTWARE']);
 
     // 2. Templates render completely
-    $vars = ['KURA_PORT' => '3000', 'KURA_APP_DIR' => '/opt/kurastream', 'KURA_LIBRARY_DIR' => '/opt/kurastream/library',
-        'KURA_API_UPSTREAM' => 'unix:/run/php/kurastream-api.sock', 'KURA_STREAM_UPSTREAM' => 'unix:/run/php/kurastream-stream.sock'];
-    $conf = st_render('deploy/nginx/kurastream.conf.template', $vars);
-    assert(!str_contains($conf, '${KURA_') && str_contains($conf, 'alias /opt/kurastream/library/;') && str_contains($conf, '$uri'), 'nginx template renders and keeps nginx variables');
-    foreach (['api', 'stream'] as $pool) {
-        $p = st_render("deploy/php-fpm/kurastream-$pool.conf.template", ['KURA_USER' => 'kurastream', 'KURA_GROUP' => 'kurastream', 'KURA_WEB_USER' => 'www-data', 'KURA_WEB_GROUP' => 'www-data',
-            'KURA_API_LISTEN' => '/run/php/a.sock', 'KURA_STREAM_LISTEN' => '/run/php/s.sock', 'KURA_PHP_ERROR_LOG' => '/var/log/x.log']);
-        assert(!str_contains($p, '${KURA_') && str_contains($p, "[kurastream-$pool]"), "$pool pool renders");
+    $bash = st_find(['bash']);
+    if (!$bash) {
+        echo "  (bash not installed: deploy template rendering skipped)\n";
+    } else {
+        $vars = ['KURA_PORT' => '3000', 'KURA_APP_DIR' => '/opt/kurastream', 'KURA_LIBRARY_DIR' => '/opt/kurastream/library',
+            'KURA_API_UPSTREAM' => 'unix:/run/php/kurastream-api.sock', 'KURA_STREAM_UPSTREAM' => 'unix:/run/php/kurastream-stream.sock'];
+        $conf = st_render('deploy/nginx/kurastream.conf.template', $vars);
+        assert(!str_contains($conf, '${KURA_') && str_contains($conf, 'alias /opt/kurastream/library/;') && str_contains($conf, '$uri'), 'nginx template renders and keeps nginx variables');
+        foreach (['api', 'stream'] as $pool) {
+            $p = st_render("deploy/php-fpm/kurastream-$pool.conf.template", ['KURA_USER' => 'kurastream', 'KURA_GROUP' => 'kurastream', 'KURA_WEB_USER' => 'www-data', 'KURA_WEB_GROUP' => 'www-data',
+                'KURA_API_LISTEN' => '/run/php/a.sock', 'KURA_STREAM_LISTEN' => '/run/php/s.sock', 'KURA_PHP_ERROR_LOG' => '/var/log/x.log']);
+            assert(!str_contains($p, '${KURA_') && str_contains($p, "[kurastream-$pool]"), "$pool pool renders");
+        }
+        echo "✓ Deployment templates render\n";
     }
-    echo "✓ Deployment templates render\n";
 
     $nginx = st_find(['nginx']);
     $fpm = st_find(['php-fpm', 'php-fpm8.4', 'php-fpm8.3', 'php-fpm8.2', 'php-fpm8.5']);
@@ -133,7 +174,7 @@ try {
     file_put_contents("$work/run/fpm.conf", "[global]\npid = $work/run/fpm.pid\nerror_log = $work/run/fpm.log\ndaemonize = no\ninclude = $work/run/pools/*.conf\n");
     @mkdir("$work/tmp", 0777, true); chmod("$work/tmp", 0777);
     $fpmEnv = array_merge(getenv(), ['TMPDIR' => "$work/tmp", 'JWT_SECRET' => JWT_SECRET, 'MEDIA_LIBRARY_PATH' => $lib, 'DB_HOST' => DB_HOST, 'DB_PORT' => DB_PORT, 'DB_NAME' => DB_NAME, 'DB_USER' => DB_USER, 'DB_PASS' => DB_PASS]);
-    $procs[] = $fpmProc = proc_open([$fpm, '--nodaemonize', '--fpm-config', "$work/run/fpm.conf", '--allow-to-run-as-root'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', "$work/run/fpm.stderr", 'w']], $p1, $root, $fpmEnv);
+    $procs[] = $fpmProc = proc_open([$fpm, '--nodaemonize', '--fpm-config', "$work/run/fpm.conf", '--allow-to-run-as-root'], [1 => ['file', (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null'), 'w'], 2 => ['file', "$work/run/fpm.stderr", 'w']], $p1, $root, $fpmEnv);
 
     $nginxConf = st_render('deploy/nginx/kurastream.conf.template', ['KURA_PORT' => (string)$port, 'KURA_APP_DIR' => $root, 'KURA_LIBRARY_DIR' => $lib,
         'KURA_API_UPSTREAM' => "unix:$work/run/api.sock", 'KURA_STREAM_UPSTREAM' => "unix:$work/run/stream.sock"]);
@@ -143,7 +184,7 @@ try {
         . "events { worker_connections 256; }\nhttp {\n include mime.types;\n default_type application/octet-stream;\n sendfile on;\n access_log off;\n"
         . " client_body_temp_path $work/prefix/body; fastcgi_temp_path $work/prefix/fcgi; proxy_temp_path $work/prefix/proxy; uwsgi_temp_path $work/prefix/uwsgi; scgi_temp_path $work/prefix/scgi;\n"
         . $nginxConf . "\n}\n");
-    $procs[] = $nginxProc = proc_open([$nginx, '-p', "$work/prefix", '-c', "$work/nginx/nginx.conf"], [1 => ['file', '/dev/null', 'w'], 2 => ['file', "$work/run/nginx.stderr", 'w']], $p2, $root);
+    $procs[] = $nginxProc = proc_open([$nginx, '-p', "$work/prefix", '-c', "$work/nginx/nginx.conf"], [1 => ['file', (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null'), 'w'], 2 => ['file', "$work/run/nginx.stderr", 'w']], $p2, $root);
     $up = false;
     for ($i = 0; $i < 80 && !$up; $i++) {
         $up = file_exists("$work/run/api.sock") && file_exists("$work/run/stream.sock") && @fsockopen('127.0.0.1', $port, $en, $es, 0.2) !== false;

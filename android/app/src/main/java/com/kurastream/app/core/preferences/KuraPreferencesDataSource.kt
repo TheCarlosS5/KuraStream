@@ -2,6 +2,7 @@ package com.kurastream.app.core.preferences
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
+import com.kurastream.app.core.network.KuraServer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -71,13 +72,14 @@ class KuraPreferencesDataSource(
             }
         }
         .map { prefs ->
+            val isOfficial = KuraServer.isOfficial(prefs[Keys.ACTIVE_SERVER_URL])
             UserSessionPreferences(
-                activeServerId = prefs[Keys.ACTIVE_SERVER_ID],
-                activeServerUrl = prefs[Keys.ACTIVE_SERVER_URL],
-                activeUsername = prefs[Keys.ACTIVE_USERNAME],
-                activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID],
-                activeProfileName = prefs[Keys.ACTIVE_PROFILE_NAME],
-                isKidsMode = prefs[Keys.IS_KIDS_MODE] ?: false,
+                activeServerId = if (isOfficial) prefs[Keys.ACTIVE_SERVER_ID] ?: KuraServer.ID else KuraServer.ID,
+                activeServerUrl = KuraServer.URL,
+                activeUsername = if (isOfficial) prefs[Keys.ACTIVE_USERNAME] else null,
+                activeProfileId = if (isOfficial) prefs[Keys.ACTIVE_PROFILE_ID] else null,
+                activeProfileName = if (isOfficial) prefs[Keys.ACTIVE_PROFILE_NAME] else null,
+                isKidsMode = isOfficial && (prefs[Keys.IS_KIDS_MODE] ?: false),
                 autoSkipIntro = prefs[Keys.AUTO_SKIP_INTRO] ?: false,
                 autoSkipOutro = prefs[Keys.AUTO_SKIP_OUTRO] ?: false,
                 autoPlayNext = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
@@ -90,10 +92,29 @@ class KuraPreferencesDataSource(
         }
 
     suspend fun setActiveServer(serverId: String, serverUrl: String) {
+        require(KuraServer.isOfficial(serverUrl)) { "El servidor de KuraStream es fijo" }
         dataStore.edit { prefs ->
             prefs[Keys.ACTIVE_SERVER_ID] = serverId
-            prefs[Keys.ACTIVE_SERVER_URL] = serverUrl
+            prefs[Keys.ACTIVE_SERVER_URL] = KuraServer.URL
         }
+    }
+
+    /** Returns true when credentials from a previous custom server must be discarded. */
+    suspend fun initializeOfficialServer(): Boolean {
+        var changedServer = false
+        dataStore.edit { prefs ->
+            if (!KuraServer.isOfficial(prefs[Keys.ACTIVE_SERVER_URL])) {
+                changedServer = true
+                prefs[Keys.ACTIVE_SERVER_ID] = KuraServer.ID
+                prefs.remove(Keys.ACTIVE_USERNAME)
+                prefs.remove(Keys.ACTIVE_PROFILE_ID)
+                prefs.remove(Keys.ACTIVE_PROFILE_NAME)
+                prefs.remove(Keys.IS_KIDS_MODE)
+            }
+            if (prefs[Keys.ACTIVE_SERVER_ID].isNullOrBlank()) prefs[Keys.ACTIVE_SERVER_ID] = KuraServer.ID
+            prefs[Keys.ACTIVE_SERVER_URL] = KuraServer.URL
+        }
+        return changedServer
     }
 
     suspend fun setActiveUser(username: String) {
@@ -132,12 +153,13 @@ class KuraPreferencesDataSource(
      * Brings this device in line with what the profile saved on the server (the web app, another phone): only the
      * four preferences the server stores are touched; device-only settings (seek seconds, subtitle size) stay.
      */
-    suspend fun applyServerPreferences(autoSkipIntro: Boolean, autoPlayNext: Boolean, audioLang: String, subLang: String) {
+    /** Fields the server left unset (null) keep this device's value. */
+    suspend fun applyServerPreferences(autoSkipIntro: Boolean?, autoPlayNext: Boolean?, audioLang: String?, subLang: String?) {
         dataStore.edit { prefs ->
-            prefs[Keys.AUTO_SKIP_INTRO] = autoSkipIntro
-            prefs[Keys.AUTO_PLAY_NEXT] = autoPlayNext
-            prefs[Keys.PREF_AUDIO_LANG] = audioLang
-            prefs[Keys.PREF_SUB_LANG] = subLang
+            autoSkipIntro?.let { prefs[Keys.AUTO_SKIP_INTRO] = it }
+            autoPlayNext?.let { prefs[Keys.AUTO_PLAY_NEXT] = it }
+            audioLang?.takeIf { it.isNotBlank() }?.let { prefs[Keys.PREF_AUDIO_LANG] = it }
+            subLang?.takeIf { it.isNotBlank() }?.let { prefs[Keys.PREF_SUB_LANG] = it }
         }
     }
 

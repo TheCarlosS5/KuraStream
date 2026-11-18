@@ -33,21 +33,26 @@ class PlaybackConnectionManager @Inject constructor(
 
     /** Callers waiting for the controller. Several screens can ask at once; only one connection is made. */
     private val pendingCallbacks = mutableListOf<(Player) -> Unit>()
+    private val pendingErrorCallbacks = mutableListOf<(Throwable) -> Unit>()
 
     private val _connectionErrors = MutableSharedFlow<Throwable>(extraBufferCapacity = 1)
     /** Emitted when the playback service could not be reached even after a retry (the UI can say so). */
     val connectionErrors: SharedFlow<Throwable> = _connectionErrors.asSharedFlow()
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
-    /** Main thread only. [onConnected] runs once the controller exists (immediately if it already does). */
-    fun getPlayer(onConnected: (Player) -> Unit) {
+    /**
+     * Main thread only. [onConnected] runs once the controller exists (immediately if it already does);
+     * [onError] runs if the service could not be reached even after the retry.
+     */
+    fun getPlayer(onError: ((Throwable) -> Unit)? = null, onConnected: (Player) -> Unit) {
         val current = _player.value
         if (current != null) {
             onConnected(current)
             return
         }
         pendingCallbacks += onConnected
+        if (onError != null) pendingErrorCallbacks += onError
         if (controllerFuture != null) return   // a connection is already being made
         connect(attempt = 1)
     }
@@ -74,6 +79,7 @@ class PlaybackConnectionManager @Inject constructor(
                     _player.value = controller
                     val callbacks = pendingCallbacks.toList()
                     pendingCallbacks.clear()
+                    pendingErrorCallbacks.clear()
                     callbacks.forEach { it(controller) }
                 } catch (e: Exception) {
                     android.util.Log.e("KuraPlayback", "No se pudo conectar con KuraPlaybackService (intento $attempt)", e)
@@ -84,8 +90,11 @@ class PlaybackConnectionManager @Inject constructor(
                     if (attempt < MAX_CONNECT_ATTEMPTS) {
                         mainHandler.postDelayed({ if (controllerFuture == null && pendingCallbacks.isNotEmpty()) connect(attempt + 1) }, RETRY_DELAY_MS)
                     } else {
+                        val errorCallbacks = pendingErrorCallbacks.toList()
                         pendingCallbacks.clear()
+                        pendingErrorCallbacks.clear()
                         _connectionErrors.tryEmit(e)
+                        errorCallbacks.forEach { it(e) }
                     }
                 }
             },
@@ -100,15 +109,28 @@ class PlaybackConnectionManager @Inject constructor(
      */
     @Volatile
     private var owner: Any? = null
+    private var onOwnerRevoked: (() -> Unit)? = null
 
-    fun claim(newOwner: Any) {
+    /**
+     * Hands the player to [newOwner]. The previous owner is told *before* anything else touches the
+     * player, so it can freeze its own position: right after this the player holds the new episode, and
+     * reading currentPosition then would file the new episode's time under the old one.
+     */
+    fun claim(newOwner: Any, onRevoked: (() -> Unit)? = null) {
+        if (owner !== newOwner) {
+            val revoked = onOwnerRevoked
+            onOwnerRevoked = null
+            revoked?.invoke()
+        }
         owner = newOwner
+        onOwnerRevoked = onRevoked
     }
 
     /** Stops playback if [candidate] is still the current owner. Returns true when it did. */
     fun stopIfOwner(candidate: Any): Boolean {
         if (owner !== candidate) return false
         owner = null
+        onOwnerRevoked = null
         _player.value?.let {
             it.stop()
             it.clearMediaItems()
@@ -122,6 +144,7 @@ class PlaybackConnectionManager @Inject constructor(
         }
         controllerFuture = null
         pendingCallbacks.clear()
+        pendingErrorCallbacks.clear()
         _player.value = null
     }
 }

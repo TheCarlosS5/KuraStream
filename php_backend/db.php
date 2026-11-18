@@ -7,28 +7,66 @@ class Database {
     public static bool $throwOnConnectFailure = false;
 
     private static ?PDO $pdo = null;
+    private static ?PDO $auxPdo = null;
 
     public static function setConnection(?PDO $customPdo): void {
         self::$pdo = $customPdo;
+        if ($customPdo === null) {
+            self::$auxPdo = null;
+        }
+    }
+
+    public static function setAuxiliaryConnection(?PDO $customPdo): void {
+        self::$auxPdo = $customPdo;
+    }
+
+    /** Run a local computation with isolated connections, without opening the configured database. */
+    public static function withConnection(PDO $temporary, callable $work): mixed {
+        $previous = self::$pdo;
+        $previousAuxiliary = self::$auxPdo;
+        self::$pdo = $temporary;
+        self::$auxPdo = $temporary;
+        try {
+            return $work();
+        } finally {
+            self::$pdo = $previous;
+            self::$auxPdo = $previousAuxiliary;
+        }
+    }
+
+    public static function createConnection(): PDO {
+        return new PDO(
+            "mysql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME . ";charset=utf8mb4",
+            DB_USER,
+            DB_PASS,
+            [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_TIMEOUT => 2,
+                PDO::MYSQL_ATTR_INIT_COMMAND => "SET time_zone = '+00:00'"
+            ]
+        );
+    }
+
+    public static function getAuxiliaryConnection(): PDO {
+        if (self::$auxPdo === null) {
+            try {
+                self::$auxPdo = self::createConnection();
+            } catch (PDOException $e) {
+                if (defined('TESTING_MODE')) {
+                    throw new PDOException("Database connection error (sanitized)", (int)$e->getCode());
+                }
+                throw $e;
+            }
+        }
+        return self::$auxPdo;
     }
 
     public static function getConnection(): PDO {
         if (self::$pdo === null) {
             try {
                 // Connect directly to kurastream DB
-                self::$pdo = new PDO(
-                    "mysql:host=" . DB_HOST . ";port=" . DB_PORT . ";dbname=" . DB_NAME . ";charset=utf8mb4",
-                    DB_USER,
-                    DB_PASS,
-                    [
-                        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-                        PDO::ATTR_TIMEOUT => 2,
-                        // Every timestamp is stored and read in UTC whatever the database server's own zone is
-                        // (a MySQL container is UTC, a Debian host is local time); responses add the "Z".
-                        PDO::MYSQL_ATTR_INIT_COMMAND => "SET time_zone = '+00:00'"
-                    ]
-                );
+                self::$pdo = self::createConnection();
             } catch (PDOException $e) {
                 error_log("Database Connection Error: " . $e->getMessage());
                 if (defined('TESTING_MODE')) {
@@ -218,7 +256,8 @@ class DbHelper {
         $total = $db->prepare('SELECT COUNT(*) FROM shows' . $whereSql);
         $total->execute($params);
 
-        $sql = 'SELECT ' . self::CATALOG_COLUMNS . ' FROM shows' . $whereSql . ' ORDER BY ' . $order;
+        // episode_count feeds the card hover preview; idx_episodes_show keeps the subquery cheap.
+        $sql = 'SELECT ' . self::CATALOG_COLUMNS . ', (SELECT COUNT(*) FROM episodes e WHERE e.show_id = shows.id) AS episode_count FROM shows' . $whereSql . ' ORDER BY ' . $order;
         $limit = isset($opts['limit']) ? max(1, min(1000, (int)$opts['limit'])) : null;
         if ($limit !== null) {
             $sql .= ' LIMIT ' . $limit . ' OFFSET ' . max(0, (int)($opts['offset'] ?? 0));
@@ -228,6 +267,7 @@ class DbHelper {
         $items = array_map(function ($s) {
             $s['rating'] = (float)$s['rating'];
             $s['year'] = $s['year'] !== null ? (int)$s['year'] : null;
+            $s['episode_count'] = (int)($s['episode_count'] ?? 0);
             return $s;
         }, $stmt->fetchAll());
         return ['items' => $items, 'total' => (int)$total->fetchColumn()];
@@ -447,8 +487,8 @@ class DbHelper {
 
         $ratings = self::getRatings($username, $profile);
         $loved = array_keys(array_filter($ratings, fn($r) => $r >= 4));
-        $seedIds = array_slice(array_values(array_unique(array_merge($loved, $recent))), 0, 3);
-        if (!$seedIds) {
+        $allSeeds = array_values(array_unique(array_merge($loved, $recent)));
+        if (!$allSeeds) {
             return [];
         }
 
@@ -460,6 +500,17 @@ class DbHelper {
         $byId = [];
         foreach ($catalog as $row) {
             $byId[$row['id']] = $row;
+        }
+
+        $eligibleSeeds = [];
+        foreach ($allSeeds as $sid) {
+            if (isset($byId[$sid]) && $allowed($byId[$sid])) {
+                $eligibleSeeds[] = $sid;
+            }
+        }
+        $seedIds = array_slice($eligibleSeeds, 0, 3);
+        if (!$seedIds) {
+            return [];
         }
 
         $groups = [];
@@ -781,6 +832,31 @@ class DbHelper {
         }
         usort($rows, fn($a, $b) => [(int)$a['season_number'] <= 0 ? 1 : 0, (int)$a['season_number']]
             <=> [(int)$b['season_number'] <= 0 ? 1 : 0, (int)$b['season_number']]);
+        return $rows;
+    }
+
+    public static function getSeasonsForShows(array $showIds): array {
+        $showIds = array_values(array_filter(array_unique($showIds), fn($id) => $id !== null && $id !== ''));
+        if (empty($showIds)) return [];
+
+        $db = Database::getConnection();
+        try {
+            $placeholders = implode(',', array_fill(0, count($showIds), '?'));
+            $stmt = $db->prepare("SELECT * FROM show_seasons WHERE show_id IN ($placeholders)");
+            $stmt->execute($showIds);
+            $rows = $stmt->fetchAll();
+        } catch (Throwable $e) {
+            return [];
+        }
+        usort($rows, fn($a, $b) => [
+            (string)($a['show_id'] ?? ''),
+            (int)$a['season_number'] <= 0 ? 1 : 0,
+            (int)$a['season_number']
+        ] <=> [
+            (string)($b['show_id'] ?? ''),
+            (int)$b['season_number'] <= 0 ? 1 : 0,
+            (int)$b['season_number']
+        ]);
         return $rows;
     }
 
@@ -1640,169 +1716,270 @@ class DbHelper {
     }
 
     public static function saveUserProfile(string $username, array $data): array {
-        $db = Database::getConnection();
-        $id = !empty($data['id']) ? trim((string)$data['id']) : null;
-        $existing = null;
+        $callerOwnsTransaction = Database::getConnection()->inTransaction();
+        $replacedOldAvatar = null;
+        $newUploadedAvatarFile = null;
 
-        if ($id) {
-            $checkStmt = $db->prepare("SELECT * FROM user_profiles WHERE id = :id");
-            $checkStmt->execute(['id' => $id]);
-            $existing = $checkStmt->fetch();
-            if ($existing) {
-                if ($existing['username'] !== $username) {
-                    jsonError('Acceso denegado: El perfil no pertenece a este usuario', 403);
-                }
-                if (!empty($existing['pin'])) {
-                    $currentPin = trim((string)($data['current_pin'] ?? ''));
-                    RateLimiter::consumePinAttempt($username, (string)$existing['id']);
-                    if (empty($currentPin) || !password_verify($currentPin, $existing['pin'])) {
-                        jsonError('PIN actual requerido o incorrecto para modificar este perfil', 403);
+        try {
+            $savedProfile = self::transactional(function (PDO $db) use ($username, $data, &$replacedOldAvatar, &$newUploadedAvatarFile) {
+                $id = !empty($data['id']) ? trim((string)$data['id']) : null;
+                $existing = null;
+
+                if ($id) {
+                    $checkStmt = $db->prepare("SELECT * FROM user_profiles WHERE id = :id FOR UPDATE");
+                    $checkStmt->execute(['id' => $id]);
+                    $existing = $checkStmt->fetch();
+                    if ($existing) {
+                        if ($existing['username'] !== $username) {
+                            jsonError('Acceso denegado: El perfil no pertenece a este usuario', 403);
+                        }
+                        if (!empty($existing['pin'])) {
+                            $currentPin = trim((string)($data['current_pin'] ?? ''));
+                            RateLimiter::consumePinAttempt($username, (string)$existing['id']);
+                            if (empty($currentPin) || !password_verify($currentPin, $existing['pin'])) {
+                                jsonError('PIN actual requerido o incorrecto para modificar este perfil', 403);
+                            }
+                            RateLimiter::clearPinAttempts($username, (string)$existing['id']);
+                        }
+                    } else {
+                        // Client supplied an id that doesn't exist: ignore it and generate a secure random ID
+                        $id = 'prof_' . bin2hex(random_bytes(16));
                     }
-                    RateLimiter::clearPinAttempts($username, (string)$existing['id']);
+                } else {
+                    $id = 'prof_' . bin2hex(random_bytes(16));
                 }
-            } else {
-                // Client supplied an id that doesn't exist: ignore it and generate a secure random ID
-                $id = 'prof_' . bin2hex(random_bytes(16));
+
+                $hasName = array_key_exists('name', $data);
+                $hasProfileName = array_key_exists('profile_name', $data);
+                if (!$hasName && !$hasProfileName) {
+                    $name = $existing ? (string)($existing['name'] ?? 'Perfil') : 'Perfil';
+                } else {
+                    $rawName = $data['profile_name'] ?? $data['name'] ?? 'Perfil';
+                    if (!is_string($rawName)) {
+                        jsonError('El nombre del perfil debe ser texto', 400);
+                    }
+                    $name = trim($rawName);
+                    if (mb_strlen($name, 'UTF-8') > 64) {
+                        jsonError('El nombre del perfil no puede superar 64 caracteres', 400);
+                    }
+                    if (empty($name)) {
+                        $name = 'Perfil';
+                    }
+                }
+
+                // Enforce uniqueness of profile name per user
+                $dupCheck = $db->prepare("SELECT id FROM user_profiles WHERE username = :u AND name = :n AND id != :id");
+                $dupCheck->execute(['u' => $username, 'n' => $name, 'id' => $id]);
+                if ($dupCheck->fetch()) {
+                    jsonError('Ya existe un perfil con ese nombre para este usuario', 409);
+                }
+
+                $hasAvatarColor = array_key_exists('avatar_color', $data);
+                $hasColor = array_key_exists('color', $data);
+                if (!$hasAvatarColor && !$hasColor) {
+                    $color = $existing ? self::normalizeProfileColor($existing['color'] ?? '#a855f7') : '#a855f7';
+                } else {
+                    $color = $data['avatar_color'] ?? $data['color'] ?? '#a855f7';
+                    if (!self::isValidProfileColor($color)) {
+                        jsonError('El color del perfil debe tener el formato #RRGGBB', 400);
+                    }
+                }
+
+                if (array_key_exists('is_kids', $data)) {
+                    $isKids = !empty($data['is_kids']) ? 1 : 0;
+                } else {
+                    $isKids = $existing ? (!empty($existing['is_kids']) ? 1 : 0) : 0;
+                }
+
+                // Parental caps keep their value when a client (an older app) does not send them
+                $maxRating = $existing['max_rating'] ?? null;
+                if (array_key_exists('max_rating', $data)) {
+                    $raw = is_string($data['max_rating']) ? strtoupper(trim($data['max_rating'])) : '';
+                    if ($raw === '' || $raw === 'NONE') {
+                        $maxRating = null;
+                    } elseif (isset(self::MAX_RATING_LEVEL[$raw])) {
+                        $maxRating = $raw;
+                    } else {
+                        jsonError('La clasificación máxima debe ser G, PG, PG-13 o ninguna', 400);
+                    }
+                }
+                $dailyLimit = isset($existing['daily_limit_minutes']) ? (int)$existing['daily_limit_minutes'] : null;
+                if (array_key_exists('daily_limit_minutes', $data)) {
+                    if ($data['daily_limit_minutes'] === null || $data['daily_limit_minutes'] === '' || $data['daily_limit_minutes'] === 0) {
+                        $dailyLimit = null;
+                    } elseif (is_numeric($data['daily_limit_minutes']) && (int)$data['daily_limit_minutes'] >= 15 && (int)$data['daily_limit_minutes'] <= 1440) {
+                        $dailyLimit = (int)$data['daily_limit_minutes'];
+                    } else {
+                        jsonError('El límite diario debe estar entre 15 y 1440 minutos', 400);
+                    }
+                }
+                $rawPin = trim((string)($data['pin'] ?? ''));
+                $pinHash = $existing ? ($existing['pin'] ?? '') : '';
+                if ($rawPin !== '') {
+                    if (!preg_match('/^[0-9]{4,6}$/', $rawPin)) {
+                        jsonError('El PIN debe tener entre 4 y 6 dígitos', 400);
+                    }
+                    // Always hash with bcrypt - never accept raw unverified hash prefixes
+                    $pinHash = password_hash($rawPin, PASSWORD_BCRYPT);
+                } elseif (!empty($data['remove_pin'])) {
+                    $pinHash = '';
+                }
+
+                foreach (['avatar', 'avatar_image'] as $avatarKey) {
+                    if (array_key_exists($avatarKey, $data)) {
+                        $raw = $data[$avatarKey];
+                        if ($raw !== null && !is_string($raw)) {
+                            jsonError('El avatar debe ser texto', 400);
+                        }
+                    }
+                }
+
+                $hasAvatar = array_key_exists('avatar', $data);
+                $hasAvatarImage = array_key_exists('avatar_image', $data);
+                if (!$hasAvatar && !$hasAvatarImage) {
+                    $avatar = $existing ? (string)($existing['avatar'] ?? '') : '';
+                } else {
+                    $avatar = $data['avatar'] ?? ($data['avatar_image'] ?? '');
+                }
+                $pendingAvatarUpload = null;
+                if ($avatar !== '' && str_starts_with($avatar, 'data:')) {
+                    $parts = explode(',', $avatar, 2);
+                    $dataBin = base64_decode($parts[1] ?? '', true);
+                    // Only raster images are stored: an SVG (or anything else) served from /library would be
+                    // same-origin active content.
+                    $imageInfo = ($dataBin !== false && strlen($dataBin) <= 5 * 1024 * 1024) ? @getimagesizefromstring($dataBin) : false;
+                    $extensions = [IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_GIF => 'gif', IMAGETYPE_WEBP => 'webp'];
+                    if ($imageInfo === false || !isset($extensions[$imageInfo[2]])) {
+                        jsonError('El avatar debe ser una imagen JPG, PNG, GIF o WebP de hasta 5 MB', 400);
+                    }
+                    $pendingAvatarUpload = [
+                        'bin' => $dataBin,
+                        'ext' => $extensions[$imageInfo[2]],
+                    ];
+                } elseif ($avatar !== '') {
+                    $avatar = self::normalizeAvatarUrl($avatar);
+                    // Adopting an uploaded-file URL copies the raster bytes into a fresh owned file,
+                    // closing races against concurrent deletions. Unchanged edits and presets stay as-is.
+                    if ($avatar !== '' && str_starts_with($avatar, '/library/avatars/uploads/')) {
+                        if ($existing === null || ($existing['avatar'] ?? '') !== $avatar) {
+                            $file = basename($avatar);
+                            if ($file === '' || !preg_match('/^avatar_[A-Za-z0-9_-]+\.(?:jpg|png|gif|webp)$/', $file)) {
+                                jsonError('Avatar no válido', 400);
+                            }
+                            $avatarDir = LIBRARY_DIR . '/avatars/uploads';
+                            $sourcePath = $avatarDir . '/' . $file;
+                            if (!is_file($sourcePath) || is_link($sourcePath)) {
+                                jsonError('El avatar seleccionado no existe o no está disponible', 400);
+                            }
+                            $realSource = realpath($sourcePath);
+                            $realDir = realpath($avatarDir);
+                            if ($realSource === false || $realDir === false || !str_starts_with(strtolower($realSource), strtolower($realDir) . DIRECTORY_SEPARATOR)) {
+                                jsonError('Avatar no válido', 400);
+                            }
+                            $dataBin = @file_get_contents($sourcePath, false, null, 0, 5 * 1024 * 1024 + 1);
+                            if ($dataBin === false) {
+                                jsonError('El avatar seleccionado no está disponible', 400);
+                            }
+                            if (strlen($dataBin) > 5 * 1024 * 1024) {
+                                jsonError('El avatar no puede superar 5 MB', 400);
+                            }
+                            $imageInfo = @getimagesizefromstring($dataBin);
+                            $extensions = [IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_GIF => 'gif', IMAGETYPE_WEBP => 'webp'];
+                            if ($imageInfo === false || !isset($extensions[$imageInfo[2]])) {
+                                jsonError('El avatar debe ser una imagen JPG, PNG, GIF o WebP', 400);
+                            }
+                            $pendingAvatarUpload = [
+                                'bin' => $dataBin,
+                                'ext' => $extensions[$imageInfo[2]],
+                            ];
+                        }
+                    }
+                }
+
+                // Pure validation is complete before writing any file so that validation failures
+                // cannot leak orphaned uploads when jsonError calls exit() in production.
+                if ($pendingAvatarUpload !== null) {
+                    $avatarDir = LIBRARY_DIR . '/avatars/uploads';
+                    if (!is_dir($avatarDir)) {
+                        @mkdir($avatarDir, 0775, true);
+                    }
+                    $cleanUser = preg_replace('/[^a-zA-Z0-9_-]/', '', $username);
+                    $filename = 'avatar_' . $cleanUser . '_' . bin2hex(random_bytes(6)) . '.' . $pendingAvatarUpload['ext'];
+                    $newUploadedAvatarFile = $avatarDir . '/' . $filename;
+                    if (@file_put_contents($newUploadedAvatarFile, $pendingAvatarUpload['bin']) === false) {
+                        if (file_exists($newUploadedAvatarFile)) {
+                            @unlink($newUploadedAvatarFile);
+                        }
+                        $newUploadedAvatarFile = null;
+                        jsonError('No se pudo guardar el avatar', 500);
+                    }
+                    $avatar = '/library/avatars/uploads/' . $filename;
+                }
+
+                // History, favorites and preferences are keyed by profile name, so a rename must carry them along.
+                if ($existing && ($existing['name'] ?? '') !== $name) {
+                    self::moveProfileData($username, (string)$existing['name'], $name);
+                }
+
+                $stmt = $db->prepare("
+                    INSERT INTO user_profiles (id, username, name, avatar, color, is_kids, pin, max_rating, daily_limit_minutes)
+                    VALUES (:id, :u, :n, :a, :c, :k, :p, :mr, :dl)
+                    ON DUPLICATE KEY UPDATE
+                        name = VALUES(name),
+                        avatar = VALUES(avatar),
+                        color = VALUES(color),
+                        is_kids = VALUES(is_kids),
+                        pin = VALUES(pin),
+                        max_rating = VALUES(max_rating),
+                        daily_limit_minutes = VALUES(daily_limit_minutes)
+                ");
+                $stmt->execute([
+                    'id' => $id,
+                    'u' => $username,
+                    'n' => $name,
+                    'a' => $avatar,
+                    'c' => $color,
+                    'k' => $isKids,
+                    'p' => $pinHash,
+                    'mr' => $maxRating,
+                    'dl' => $dailyLimit
+                ]);
+
+                if ($existing && ($existing['avatar'] ?? '') !== $avatar) {
+                    $replacedOldAvatar = (string)($existing['avatar'] ?? '');
+                }
+
+                return self::sanitizeProfileForClient([
+                    'id' => $id,
+                    'username' => $username,
+                    'name' => $name,
+                    'profile_name' => $name,
+                    'avatar' => $avatar,
+                    'color' => $color,
+                    'avatar_color' => $color,
+                    'is_kids' => (bool)$isKids,
+                    'max_rating' => $maxRating,
+                    'daily_limit_minutes' => $dailyLimit,
+                    'pin' => $pinHash
+                ]);
+            });
+        } catch (Throwable $e) {
+            if ($newUploadedAvatarFile !== null && file_exists($newUploadedAvatarFile)) {
+                @unlink($newUploadedAvatarFile);
             }
-        } else {
-            $id = 'prof_' . bin2hex(random_bytes(16));
+            throw $e;
         }
 
-        $rawName = $data['profile_name'] ?? $data['name'] ?? 'Perfil';
-        if (!is_string($rawName)) {
-            jsonError('El nombre del perfil debe ser texto', 400);
-        }
-        $name = trim($rawName);
-        if (mb_strlen($name, 'UTF-8') > 64) {
-            jsonError('El nombre del perfil no puede superar 64 caracteres', 400);
-        }
-        if (empty($name)) {
-            $name = 'Perfil';
+        // Retain files when caller owns transaction to avoid destroying data if caller rolls back.
+        if (!$callerOwnsTransaction && $replacedOldAvatar !== null && $replacedOldAvatar !== '') {
+            self::deleteUploadedAvatar($replacedOldAvatar);
         }
 
-        // Enforce uniqueness of profile name per user
-        $dupCheck = $db->prepare("SELECT id FROM user_profiles WHERE username = :u AND name = :n AND id != :id");
-        $dupCheck->execute(['u' => $username, 'n' => $name, 'id' => $id]);
-        if ($dupCheck->fetch()) {
-            jsonError('Ya existe un perfil con ese nombre para este usuario', 409);
-        }
-
-        $avatar = (string)($data['avatar'] ?? ($data['avatar_image'] ?? ''));
-        if ($avatar !== '' && str_starts_with($avatar, 'data:')) {
-            $parts = explode(',', $avatar, 2);
-            $dataBin = base64_decode($parts[1] ?? '', true);
-            // Only raster images are stored: an SVG (or anything else) served from /library would be
-            // same-origin active content.
-            $imageInfo = ($dataBin !== false && strlen($dataBin) <= 5 * 1024 * 1024) ? @getimagesizefromstring($dataBin) : false;
-            $extensions = [IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_GIF => 'gif', IMAGETYPE_WEBP => 'webp'];
-            if ($imageInfo === false || !isset($extensions[$imageInfo[2]])) {
-                jsonError('El avatar debe ser una imagen JPG, PNG, GIF o WebP de hasta 5 MB', 400);
-            }
-            $avatarDir = LIBRARY_DIR . '/avatars/uploads';
-            if (!is_dir($avatarDir)) {
-                @mkdir($avatarDir, 0775, true);
-            }
-            $cleanUser = preg_replace('/[^a-zA-Z0-9_-]/', '', $username);
-            $filename = 'avatar_' . $cleanUser . '_' . bin2hex(random_bytes(6)) . '.' . $extensions[$imageInfo[2]];
-            if (@file_put_contents($avatarDir . '/' . $filename, $dataBin) === false) {
-                jsonError('No se pudo guardar el avatar', 500);
-            }
-            $avatar = '/library/avatars/uploads/' . $filename;
-        } elseif ($avatar !== '') {
-            $avatar = self::normalizeAvatarUrl($avatar);
-        }
-
-        $color = $data['avatar_color'] ?? $data['color'] ?? '#a855f7';
-        if (!self::isValidProfileColor($color)) {
-            jsonError('El color del perfil debe tener el formato #RRGGBB', 400);
-        }
-        $isKids = !empty($data['is_kids']) ? 1 : 0;
-
-        // Parental caps keep their value when a client (an older app) does not send them
-        $maxRating = $existing['max_rating'] ?? null;
-        if (array_key_exists('max_rating', $data)) {
-            $raw = is_string($data['max_rating']) ? strtoupper(trim($data['max_rating'])) : '';
-            if ($raw === '' || $raw === 'NONE') {
-                $maxRating = null;
-            } elseif (isset(self::MAX_RATING_LEVEL[$raw])) {
-                $maxRating = $raw;
-            } else {
-                jsonError('La clasificación máxima debe ser G, PG, PG-13 o ninguna', 400);
-            }
-        }
-        $dailyLimit = isset($existing['daily_limit_minutes']) ? (int)$existing['daily_limit_minutes'] : null;
-        if (array_key_exists('daily_limit_minutes', $data)) {
-            if ($data['daily_limit_minutes'] === null || $data['daily_limit_minutes'] === '' || $data['daily_limit_minutes'] === 0) {
-                $dailyLimit = null;
-            } elseif (is_numeric($data['daily_limit_minutes']) && (int)$data['daily_limit_minutes'] >= 15 && (int)$data['daily_limit_minutes'] <= 1440) {
-                $dailyLimit = (int)$data['daily_limit_minutes'];
-            } else {
-                jsonError('El límite diario debe estar entre 15 y 1440 minutos', 400);
-            }
-        }
-        $rawPin = trim((string)($data['pin'] ?? ''));
-        $pinHash = $existing ? ($existing['pin'] ?? '') : '';
-        if ($rawPin !== '') {
-            if (!preg_match('/^[0-9]{4,6}$/', $rawPin)) {
-                jsonError('El PIN debe tener entre 4 y 6 dígitos', 400);
-            }
-            // Always hash with bcrypt - never accept raw unverified hash prefixes
-            $pinHash = password_hash($rawPin, PASSWORD_BCRYPT);
-        } elseif (!empty($data['remove_pin'])) {
-            $pinHash = '';
-        }
-
-        // History, favorites and preferences are keyed by profile name, so a rename must carry them along.
-        if ($existing && ($existing['name'] ?? '') !== $name) {
-            self::moveProfileData($username, (string)$existing['name'], $name);
-        }
-
-        $stmt = $db->prepare("
-            INSERT INTO user_profiles (id, username, name, avatar, color, is_kids, pin, max_rating, daily_limit_minutes)
-            VALUES (:id, :u, :n, :a, :c, :k, :p, :mr, :dl)
-            ON DUPLICATE KEY UPDATE
-                name = VALUES(name),
-                avatar = VALUES(avatar),
-                color = VALUES(color),
-                is_kids = VALUES(is_kids),
-                pin = VALUES(pin),
-                max_rating = VALUES(max_rating),
-                daily_limit_minutes = VALUES(daily_limit_minutes)
-        ");
-        $stmt->execute([
-            'id' => $id,
-            'u' => $username,
-            'n' => $name,
-            'a' => $avatar,
-            'c' => $color,
-            'k' => $isKids,
-            'p' => $pinHash,
-            'mr' => $maxRating,
-            'dl' => $dailyLimit
-        ]);
-
-        // A replaced upload would otherwise stay in /library/avatars/uploads forever.
-        if ($existing && ($existing['avatar'] ?? '') !== $avatar) {
-            self::deleteUploadedAvatar((string)($existing['avatar'] ?? ''));
-        }
-
-        return self::sanitizeProfileForClient([
-            'id' => $id,
-            'username' => $username,
-            'name' => $name,
-            'profile_name' => $name,
-            'avatar' => $avatar,
-            'color' => $color,
-            'avatar_color' => $color,
-            'is_kids' => (bool)$isKids,
-            'max_rating' => $maxRating,
-            'daily_limit_minutes' => $dailyLimit,
-            'pin' => $pinHash
-        ]);
+        return $savedProfile;
     }
 
     /** Tables whose rows belong to a profile through (username, profile_name). Comments stay as authored. */
-    private const PROFILE_DATA_TABLES = ['watch_history', 'favorites', 'user_preferences', 'show_list_status', 'show_ratings'];
+    private const PROFILE_DATA_TABLES = ['watch_history', 'favorites', 'user_preferences', 'show_list_status', 'show_ratings', 'profile_watch_time'];
 
     private static function moveProfileData(string $username, string $oldName, string $newName): void {
         // A rename must move history, favorites and preferences together or not at all.
@@ -1817,7 +1994,7 @@ class DbHelper {
         });
     }
 
-    /** Removes a profile photo uploaded by a user; presets and external URLs are left alone. */
+    /** Removes an uploaded profile photo when no profile references it; presets/external URLs are ignored. */
     private static function deleteUploadedAvatar(string $avatarUrl): void {
         $prefix = '/library/avatars/uploads/';
         if (!str_starts_with($avatarUrl, $prefix)) {
@@ -1827,6 +2004,20 @@ class DbHelper {
         if ($file === '' || !preg_match('/^avatar_[A-Za-z0-9_-]+\.(?:jpg|png|gif|webp)$/', $file)) {
             return;
         }
+
+        // Never delete an upload still referenced by any profile.
+        // Concurrent reassignment after this check can still race with deletion.
+        try {
+            $db = Database::getConnection();
+            $stmt = $db->prepare('SELECT 1 FROM user_profiles WHERE avatar = :url LIMIT 1');
+            $stmt->execute(['url' => $prefix . $file]);
+            if ($stmt->fetchColumn() !== false) {
+                return;
+            }
+        } catch (Throwable) {
+            return;
+        }
+
         $path = LIBRARY_DIR . '/avatars/uploads/' . $file;
         if (is_file($path)) {
             @unlink($path);
@@ -1834,29 +2025,30 @@ class DbHelper {
     }
 
     public static function deleteUserProfile(string $username, string $id, string $pin = ''): bool {
-        $db = Database::getConnection();
-        $checkStmt = $db->prepare("SELECT * FROM user_profiles WHERE id = :id");
-        $checkStmt->execute(['id' => $id]);
-        $existing = $checkStmt->fetch();
+        $callerOwnsTransaction = Database::getConnection()->inTransaction();
+        $replacedOldAvatar = null;
+        $deleted = self::transactional(function (PDO $db) use ($username, $id, $pin, &$replacedOldAvatar) {
+            $checkStmt = $db->prepare("SELECT * FROM user_profiles WHERE id = :id FOR UPDATE");
+            $checkStmt->execute(['id' => $id]);
+            $existing = $checkStmt->fetch();
 
-        if (!$existing) {
-            jsonError('Perfil no encontrado', 404);
-        }
-        if ($existing['username'] !== $username) {
-            jsonError('Acceso denegado: No tienes permisos para eliminar este perfil', 403);
-        }
-        if (($existing['name'] ?? '') === 'Principal') {
-            jsonError('No se puede eliminar el perfil principal', 400);
-        }
-        if (!empty($existing['pin'])) {
-            RateLimiter::consumePinAttempt($username, (string)$existing['id']);
-            if ($pin === '' || !password_verify($pin, $existing['pin'])) {
-                jsonError('PIN actual requerido o incorrecto para eliminar este perfil', 403);
+            if (!$existing) {
+                jsonError('Perfil no encontrado', 404);
             }
-            RateLimiter::clearPinAttempts($username, (string)$existing['id']);
-        }
+            if ($existing['username'] !== $username) {
+                jsonError('Acceso denegado: No tienes permisos para eliminar este perfil', 403);
+            }
+            if (($existing['name'] ?? '') === 'Principal') {
+                jsonError('No se puede eliminar el perfil principal', 400);
+            }
+            if (!empty($existing['pin'])) {
+                RateLimiter::consumePinAttempt($username, (string)$existing['id']);
+                if ($pin === '' || !password_verify($pin, $existing['pin'])) {
+                    jsonError('PIN actual requerido o incorrecto para eliminar este perfil', 403);
+                }
+                RateLimiter::clearPinAttempts($username, (string)$existing['id']);
+            }
 
-        $deleted = self::transactional(function (PDO $db) use ($username, $id, $existing) {
             $stmt = $db->prepare("DELETE FROM user_profiles WHERE username = :u AND id = :id");
             $deleted = $stmt->execute(['u' => $username, 'id' => $id]);
             // Otherwise a new profile created later with the same name would inherit this one's history.
@@ -1864,10 +2056,13 @@ class DbHelper {
                 $db->prepare("DELETE FROM {$table} WHERE username = :u AND profile_name = :p")
                     ->execute(['u' => $username, 'p' => $existing['name']]);
             }
+            $replacedOldAvatar = (string)($existing['avatar'] ?? '');
             return $deleted;
         });
-        if ($deleted) {
-            self::deleteUploadedAvatar((string)($existing['avatar'] ?? ''));
+
+        // Retain files when caller owns transaction to avoid destroying data if caller rolls back.
+        if (!$callerOwnsTransaction && $deleted && $replacedOldAvatar !== null && $replacedOldAvatar !== '') {
+            self::deleteUploadedAvatar($replacedOldAvatar);
         }
         return $deleted;
     }
@@ -2007,6 +2202,7 @@ class DbHelper {
         $row['allow_guest_controls'] = (bool)$row['allow_guest_controls'];
         $row['allow_guests'] = !empty($row['allow_guests']);
         $row['participants_count'] = (int)$row['participants_count'];
+        $row['last_sync_member'] = !empty($row['last_sync_member']) ? (string)$row['last_sync_member'] : null;
         $row['version'] = (int)($row['version'] ?? 0);
         // Clients extrapolate the host position from last_sync_timestamp; this lets them measure
         // against the server clock instead of their own (the home server often runs without NTP).
@@ -2015,7 +2211,17 @@ class DbHelper {
         return $row;
     }
 
-    public static function updatePartyPlayback(string $roomId, bool $isPlaying, float $currentTime, ?string $episodeId = null, ?int $participants = null): bool {
+    /**
+     * Presence only. Join/leave used to go through updatePartyPlayback with the stored position, which
+     * re-anchored the room clock to that stale time and rewound everyone (or undid a concurrent seek).
+     */
+    public static function updatePartyParticipants(string $roomId, int $participants): bool {
+        $db = Database::getConnection();
+        $stmt = $db->prepare("UPDATE party_rooms SET participants_count = :parts, version = version + 1, updated_at = NOW() WHERE id = :id");
+        return $stmt->execute(['parts' => max(1, $participants), 'id' => $roomId]);
+    }
+
+    public static function updatePartyPlayback(string $roomId, bool $isPlaying, float $currentTime, ?string $episodeId = null, ?int $participants = null, ?string $memberId = null): bool {
         $db = Database::getConnection();
         $nowMs = (int)(microtime(true) * 1000);
 
@@ -2035,6 +2241,11 @@ class DbHelper {
         if ($participants !== null) {
             $sql .= ", participants_count = :parts";
             $params['parts'] = max(1, $participants);
+        }
+
+        if ($memberId !== null) {
+            $sql .= ", last_sync_member = :member";
+            $params['member'] = $memberId;
         }
 
         $sql .= ", version = version + 1, updated_at = NOW() WHERE id = :id";

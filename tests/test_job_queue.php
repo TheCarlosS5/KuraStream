@@ -161,8 +161,13 @@ try {
     // 10. The real worker process: --once runs what is queued (a scan of an empty library fails cleanly)
     $db->exec("DELETE FROM jobs");
     JobQueue::enqueue('library_scan');
-    $cmd = sprintf('%s %s --once 2>&1', escapeshellarg(PHP_BINARY), escapeshellarg(__DIR__ . '/../php_backend/worker.php'));
-    $out = shell_exec('MEDIA_LIBRARY_PATH=' . escapeshellarg(sys_get_temp_dir() . '/kura_empty_lib_' . getmypid()) . ' ' . $cmd);
+    $emptyLib = sys_get_temp_dir() . '/kura_empty_lib_' . getmypid();
+    putenv('MEDIA_LIBRARY_PATH=' . $emptyLib);
+
+    $workerArgs = kura_php_command([__DIR__ . '/../php_backend/worker.php', '--once']);
+
+    $cmd = implode(' ', array_map('escapeshellarg', $workerArgs)) . ' 2>&1';
+    $out = shell_exec((PHP_OS_FAMILY === 'Windows' ? '' : 'MEDIA_LIBRARY_PATH=' . escapeshellarg($emptyLib) . ' ') . $cmd);
     $row = $db->query("SELECT status, error FROM jobs WHERE type = 'library_scan'")->fetch(PDO::FETCH_ASSOC);
     assert($row && in_array($row['status'], ['failed', 'done'], true), 'worker --once processed the scan: ' . json_encode($row) . " / $out");
     assert(str_contains((string)$out, 'ready'), 'worker started');

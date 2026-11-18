@@ -1,7 +1,6 @@
 package com.kurastream.app.feature.profiles
 
 import com.kurastream.app.core.network.ServerUrlResolver
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,8 +40,8 @@ fun ProfileSelectScreen(
 
     Scaffold(
         topBar = {
+            // The big heading below already asks the question; the bar only carries the action.
             KuraTopBar(
-                title = stringResource(R.string.who_is_watching),
                 actions = {
                     Spacer(modifier = Modifier.weight(1f))
                     TextButton(onClick = viewModel::toggleManageMode) {
@@ -77,12 +76,18 @@ fun ProfileSelectScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = KuraDimens.Space5),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                            .padding(horizontal = KuraDimens.Space5)
+                            .padding(bottom = KuraDimens.Space12),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
                     ) {
-                        Spacer(modifier = Modifier.height(KuraDimens.Space6))
+                        KuraBrandLogo(
+                            badgeSize = 36.dp,
+                            textSize = 22.sp
+                        )
+                        Spacer(modifier = Modifier.height(KuraDimens.Space4))
                         Text(
-                            text = "¿Quién está viendo?",
+                            text = stringResource(R.string.who_is_watching),
                             style = MaterialTheme.typography.displayMedium,
                             fontWeight = FontWeight.Bold,
                             color = KuraColors.TextMain
@@ -110,6 +115,16 @@ fun ProfileSelectScreen(
                             if (uiState.manageMode) {
                                 item(key = "add-profile") { AddProfileTile(onClick = viewModel::startCreateProfile) }
                             }
+                        }
+
+                        if (!uiState.generalError.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(KuraDimens.Space4))
+                            Text(
+                                text = uiState.generalError!!,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = KuraColors.Danger,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 }
@@ -167,21 +182,21 @@ private fun ProfileCardItem(
             contentAlignment = Alignment.Center
         ) {
             if (avatarUrl.isNotBlank()) {
-                // Photo or preset chosen on the web (same circle as the web profile picker)
+                // Photo or preset chosen on the web (same square tile as the web profile picker)
                 KuraAsyncImage(
                     model = avatarUrl,
                     contentDescription = profile.name,
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(CircleShape)
-                        .border(2.dp, avatarColor, CircleShape)
+                        .clip(KuraShapes.Avatar)
+                        .border(2.dp, avatarColor, KuraShapes.Avatar)
                 )
             } else {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(avatarColor.copy(alpha = 0.2f), CircleShape)
-                        .border(2.dp, avatarColor, CircleShape),
+                        .background(avatarColor.copy(alpha = 0.2f), KuraShapes.Avatar)
+                        .border(2.dp, avatarColor, KuraShapes.Avatar),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -197,7 +212,7 @@ private fun ProfileCardItem(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .background(KuraColors.Background, CircleShape)
+                        .background(KuraColors.Background, KuraShapes.Control)
                         .padding(4.dp)
                 ) {
                     Icon(
@@ -274,7 +289,7 @@ private fun AddProfileTile(onClick: () -> Unit) {
         Box(
             modifier = Modifier
                 .size(96.dp)
-                .border(2.dp, KuraColors.BorderStrong, CircleShape),
+                .border(2.dp, KuraColors.BorderStrong, KuraShapes.Avatar),
             contentAlignment = Alignment.Center
         ) {
             Icon(Icons.Default.Add, contentDescription = null, tint = KuraColors.TextSecondary, modifier = Modifier.size(40.dp))

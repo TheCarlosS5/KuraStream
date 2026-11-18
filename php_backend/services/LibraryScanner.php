@@ -6,6 +6,9 @@ require_once __DIR__ . '/FfmpegScanner.php';
 
 class LibraryScanner {
     public static function runScan(): array {
+        if (!kuraMediaProcessingAllowed()) {
+            return ['success' => false, 'error' => KURA_MEDIA_PREPARATION_MESSAGE, 'scanned_count' => 0, 'shows_count' => 0];
+        }
         $lockFile = sys_get_temp_dir() . '/kurastream_scanner.lock';
         $lockFp = @fopen($lockFile, 'c+');
         if (!$lockFp || !@flock($lockFp, LOCK_EX | LOCK_NB)) {
@@ -211,7 +214,8 @@ class LibraryScanner {
                         $epId = "{$showId}_S{$season}_E{$episode}";
                         $existingEp = DbHelper::getEpisode($epId);
 
-                        $epTitle = "Capítulo {$episode}";
+                        // A movie's single file is the movie, not "Capítulo 1"
+                        $epTitle = $mediaType === 'movie' ? (string)($showData['title'] ?? $showId) : "Capítulo {$episode}";
                         $epSynopsis = '';
                         $tmdbStill = '';
 
@@ -266,11 +270,15 @@ class LibraryScanner {
                             }
                         }
 
-                        // Discover safe external sidecar subtitles (.ass, .ssa, .srt, .vtt) in episode folder
-                        $subTracks = $probe['subtitle_tracks'] ?? [];
+                        // Rebuild external tracks from disk; only embedded metadata can follow the video's fingerprint.
+                        $subTracks = array_values(array_filter(
+                            is_array($probe['subtitle_tracks'] ?? null) ? $probe['subtitle_tracks'] : [],
+                            fn($t) => is_array($t) && ($t['source'] ?? '') !== 'external'
+                        ));
                         $videoDir = dirname($fullPath);
                         $videoBase = pathinfo($fullPath, PATHINFO_FILENAME);
                         $realLibRoot = realpath(LIBRARY_DIR);
+                        $libRootPrefix = ($realLibRoot !== false) ? rtrim($realLibRoot, '/\\') . DIRECTORY_SEPARATOR : '';
 
                         if (is_dir($videoDir) && is_readable($videoDir) && $realLibRoot) {
                             $dirFiles = @scandir($videoDir) ?: [];
@@ -283,7 +291,10 @@ class LibraryScanner {
                                 if ($sidecarBase === $videoBase || str_starts_with($sidecarBase, $videoBase . '.') || str_starts_with($sidecarBase, $videoBase . '_') || str_starts_with($sidecarBase, $videoBase . '-')) {
                                     $sidecarPath = $videoDir . DIRECTORY_SEPARATOR . $df;
                                     $realSidecar = realpath($sidecarPath);
-                                    if (!$realSidecar || !str_starts_with($realSidecar, $realLibRoot)) {
+                                    if (!$realSidecar || !is_file($realSidecar)) {
+                                        continue;
+                                    }
+                                    if ($libRootPrefix !== '' ? !str_starts_with($realSidecar, $libRootPrefix) : !str_starts_with($realSidecar, $realLibRoot)) {
                                         continue; // Prevent path traversal
                                     }
 

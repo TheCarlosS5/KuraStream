@@ -24,6 +24,15 @@ class RateLimiter {
         try {
             require_once __DIR__ . '/../db.php';
             $db = Database::getConnection();
+            $inTx = false;
+            try {
+                $inTx = $db->inTransaction();
+            } catch (Throwable) {
+                $inTx = false;
+            }
+            if ($inTx) {
+                $db = Database::getAuxiliaryConnection();
+            }
             $now = time();
             $hash = md5($key);
 
@@ -228,7 +237,17 @@ class RateLimiter {
         }
         try {
             require_once __DIR__ . '/../db.php';
-            Database::getConnection()->prepare("DELETE FROM rate_limits WHERE k = :k")->execute(['k' => md5($key)]);
+            $db = Database::getConnection();
+            $inTx = false;
+            try {
+                $inTx = $db->inTransaction();
+            } catch (Throwable) {
+                $inTx = false;
+            }
+            if ($inTx) {
+                $db = Database::getAuxiliaryConnection();
+            }
+            $db->prepare("DELETE FROM rate_limits WHERE k = :k")->execute(['k' => md5($key)]);
         } catch (Throwable $e) {
             // no table / no database: nothing stored there to clear
         }

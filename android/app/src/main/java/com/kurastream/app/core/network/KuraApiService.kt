@@ -15,6 +15,7 @@ interface KuraApiService {
     ): ServerHealthDto
 
     /** Public: the build the server offers, used to offer in-app updates. */
+    @Headers("X-No-Auth: true", "Cache-Control: no-cache")
     @GET("api/app/android")
     suspend fun getAppInfo(): AppInfoDto
 
@@ -61,6 +62,15 @@ interface KuraApiService {
 
     @GET("api/episodes/{id}")
     suspend fun getEpisodeDetails(@Path("id") episodeId: String): EpisodeDto
+
+    /** Where a remux asked to start at [start] really begins (the keyframe before it). */
+    @GET("api/stream/{id}/availability")
+    suspend fun getStreamAvailability(
+        @Path("id") episodeId: String,
+        @Query("start") start: Float,
+        @Query("audio") audioTrack: Int? = null,
+        @Query("ticket") ticket: String? = null
+    ): StreamAvailabilityDto
 
     // Subtitles
     @GET("api/subtitles/{episodeId}/{track}")

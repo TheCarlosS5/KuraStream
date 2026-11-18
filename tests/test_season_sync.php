@@ -103,4 +103,24 @@ assert(IntroSync::needsOutroLookup(['outro_source' => 'aniskip'], true) === true
 assert(IntroSync::needsOutroLookup(['outro_source' => 'aniskip_none', 'outro_checked_at' => date('Y-m-d H:i:s', time() - 86400)]) === false, 'A missing ending waits');
 assert(IntroSync::needsOutroLookup(['outro_source' => 'aniskip_none', 'outro_checked_at' => date('Y-m-d H:i:s', time() - 8 * 86400)]) === true, 'A missing ending is retried after a week');
 
+// Whole-show status (it used to be set once at import, so finished shows said "En emisión" forever)
+assert(SeasonSync::showStatus($chain, ['finished', 'finished', 'finished']) === 'upcoming', 'Mushoku: finished seasons plus an announced one is upcoming');
+$airingChain = $chain;
+$airingChain[4]['status'] = 'RELEASING';
+assert(SeasonSync::showStatus($airingChain, ['finished', 'finished'], '2026-09-27') === 'airing', 'A season airing on AniList makes the show airing even before its files are in the library');
+assert(SeasonSync::showStatus($airingChain, ['airing'], '2026-11-17') === 'upcoming', 'Mushoku: a past finale overrides a stale releasing flag');
+$grandBlue = [
+    entry(100922, 37105, 12, 'FINISHED', [2018, 7, 14], [2018, 9, 29]),
+    entry(181516, 60026, 12, 'RELEASING', [2025, 7, 8], [2025, 9, 23]),
+    entry(300003, 0, 12, 'RELEASING', [2026, 7, 7], [2026, 9, 23]),
+    entry(300004, 0, null, 'NOT_YET_RELEASED', [], []),
+];
+assert(SeasonSync::showStatus($grandBlue, ['airing'], '2026-11-17') === 'upcoming', 'Grand Blue: an announced season is not airing after the last finale');
+assert(SeasonSync::showStatus(array_slice($grandBlue, 0, 3), ['airing'], '2026-11-17') === 'finished');
+$doneChain = array_slice($chain, 0, 5);
+assert(SeasonSync::showStatus($doneChain, ['airing']) === 'finished', 'AniList wins over a stale stored season status');
+assert(SeasonSync::showStatus([], ['finished', 'airing']) === 'airing', 'Without AniList, an airing season (TMDB dates) decides');
+assert(SeasonSync::showStatus([], ['finished', null]) === 'finished', 'Without AniList, known finished seasons mean finished');
+assert(SeasonSync::showStatus([], [null, null]) === null, 'Nothing known keeps the stored status');
+
 echo "✓ Season sync tests passed\n";

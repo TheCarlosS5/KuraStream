@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { buildRelease, parseGradleVersion } from '../scripts/generate_app_release.mjs';
 
-const script = new URL('../scripts/generate_app_release.mjs', import.meta.url).pathname;
+const script = fileURLToPath(new URL('../scripts/generate_app_release.mjs', import.meta.url));
 const realGradle = fs.readFileSync(new URL('../android/app/build.gradle.kts', import.meta.url), 'utf8');
 
 test('reads versionName/versionCode from the real Gradle script', () => {
@@ -30,7 +31,7 @@ test('the CLI writes app-release.json next to the APK and prints the real SHA-25
   try {
     const apk = path.join(dir, 'KuraStream.apk');
     fs.writeFileSync(apk, Buffer.from('not really an apk'));
-    const run = spawnSync(process.execPath, [script, apk, '--variant', 'release', '--notes', 'Prueba', '--gradle', new URL('../android/app/build.gradle.kts', import.meta.url).pathname], { encoding: 'utf8' });
+    const run = spawnSync(process.execPath, [script, apk, '--variant', 'release', '--notes', 'Prueba', '--gradle', fileURLToPath(new URL('../android/app/build.gradle.kts', import.meta.url))], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
     const json = JSON.parse(fs.readFileSync(path.join(dir, 'app-release.json'), 'utf8'));
     assert.equal(json.variant, 'release');
