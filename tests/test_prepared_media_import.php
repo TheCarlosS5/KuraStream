@@ -223,7 +223,7 @@ try {
         'published_at' => '2026-11-16T12:00:00Z',
         'destination_id' => 'dest_debian_01'
     ];
-    $goodSecret = '12345678901234567890123456789012_32bytes_long';
+    $goodSecret = bin2hex(random_bytes(32));
     $shortSecret = 'too_short';
 
     // Secret < 32 bytes rejected

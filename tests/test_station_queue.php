@@ -23,7 +23,7 @@ echo "Running StationQueue tests...\n";
 $tempBase = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'kura_queue_test_' . getmypid() . '_' . bin2hex(random_bytes(4));
 mkdir($tempBase, 0755, true);
 
-$secret = '12345678901234567890123456789012_secret_key_32_bytes_min';
+$secret = bin2hex(random_bytes(32));
 putenv('KURA_DELIVERY_SECRET=' . $secret);
 
 try {

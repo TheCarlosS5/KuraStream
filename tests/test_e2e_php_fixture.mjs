@@ -47,7 +47,7 @@ assert.throws(
 // 6. Parent process.env is never mutated
 const originalDbName = process.env.DB_NAME;
 const originalJwt = process.env.JWT_SECRET;
-getFixtureEnv({ DB_NAME: 'temporary_test', JWT_SECRET: 'temp_secret_12345678901234567890' });
+getFixtureEnv({ DB_NAME: 'temporary_test', JWT_SECRET: 'fixture-only'.repeat(4) });
 assert.equal(process.env.DB_NAME, originalDbName, 'process.env.DB_NAME was mutated');
 assert.equal(process.env.JWT_SECRET, originalJwt, 'process.env.JWT_SECRET was mutated');
 

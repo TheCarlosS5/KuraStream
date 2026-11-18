@@ -23,7 +23,7 @@ echo "Running StationDelivery tests...\n";
 $tempBase = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'kura_delivery_test_' . getmypid() . '_' . bin2hex(random_bytes(4));
 mkdir($tempBase, 0755, true);
 
-$secret = '12345678901234567890123456789012_secret_key_32_bytes_min';
+$secret = bin2hex(random_bytes(32));
 
 function getFsInventory(string $dir): array {
     if (!is_dir($dir)) {
@@ -226,7 +226,7 @@ try {
     assert($tamperCaught, 'Tampered receipt body signature verification fails');
 
     // Wrong secret
-    $wrongSecret = 'wrong_secret_12345678901234567890123456789012';
+    $wrongSecret = bin2hex(random_bytes(32));
     $wrongSecretCaught = false;
     try {
         StationDelivery::verifyReceipt($signedReceipt, $wrongSecret);
